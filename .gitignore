@@ -1,0 +1,10 @@
+/dist/
+/oap-sdk/
+__pycache__/
+*.pyc
+*.key
+*.pem
+*.ncd
+*.mgu
+*.tgz
+node_modules/
