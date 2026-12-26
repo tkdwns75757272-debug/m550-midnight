@@ -1,294 +1,160 @@
 'use strict';
-/**
- * auto.js - what the flap should be doing, on top of Engine Config's controller (which sends it).
- *
- *   buttons   OPEN / CLOSE / OEM: that mode, the driving mode is not followed.
- *             DRIVE MODE: the flap follows the driving mode, on every change:
- *               Sport / Sport+ / Sport Individual -> OPEN
- *               G30 Flap: every mode except the Eco Pro family -> OPEN (the DME owns Eco: OEM)
- *               Sport, Sport+, Sport Individual, Comfort, Comfort+, Comfort Individual, Adaptive -> OPEN
- *               plug-in hybrids: Sport / Sport Individual / Sport+ / Boost -> OPEN, Hybrid / Hybrid Comfort -> OEM,
- *               Hybrid Eco / Electric / Electric Individual -> CLOSED
- *             DRIVE MODE is saved with the settings (key driveLink, not shown in the menu), so it is still on
- *             after the next start.
- *   rpm guard Close is paused (OEM sent, the DME opens the flap as it needs) while the live engine speed
- *             is above the "Close: hand back above" setting, and resumes below that limit - 500 rpm.
- *   no rpm    Armed with a limit set, Close is not held without a live engine speed (none yet, or none for 5 s):
- *               manual CLOSE  -> OEM, LATCHED: it stays OEM even when the signal returns; press CLOSE again;
- *               DRIVE MODE    -> OEM, paused: Close comes back by itself once a live engine speed below the
- *               (Eco Pro)        limit - 500 rpm is back (no CLOSE button to press again in DRIVE MODE).
- *             Disarmed (simulated) or limit "Never": no rpm check at all.
- *   hold      the DME lets a tester's command go after ~20 s, so OPEN / CLOSED is sent again every 15 s (setting
- *             "hold" on), or every 5 s ("fast", #342: open again sooner after the engine starts on its own strategy).
- *   toggle    the steering wheel's shortcut (cancel_hold.js, #342): Open, and back to what was chosen before.
- *
- * Disarmed: the controller simulates (nothing reaches the car); auto only follows along, no repeats.
- * Nothing here talks to the car itself: every command goes through controller.setMode().
- */
 
-const HYST = 500;
-const HOLD_MIN_RPM = 400;      // the hold re-sends only above this (the engine running)
-// actualValueModeDrivingExperience's plug-in hybrid numbers (PHEV_SPORT_STANDARD 15 ... BOOST 28, as in Ambient config)
-const PHEV_FLAP = { 15: 'OPEN', 16: 'OPEN', 23: 'OPEN', 28: 'OPEN',      // PHEV Sport, Sport Individual, Sport+, Boost
-    17: 'OEM', 19: 'OEM',                                                // PHEV Hybrid (Standard), Hybrid Comfort
-    18: 'CLOSED', 20: 'CLOSED', 21: 'CLOSED' };                          // PHEV Hybrid Eco, Electric, Electric Individual
-
-/** The driving mode (statusFESVehicleDynamicSwitchHMI.actualValueModeDrivingExperience, name or number) -> flap mode. */
+// The only persistent choice is the automatic programme. Manual OPEN and
+// CLOSED are intentionally scoped to one uninterrupted engine session.
+const NAMES = [null, '스포츠', '스포츠 플러스', '스포츠 인디비주얼', '컴포트', '컴포트 플러스',
+    '컴포트 인디비주얼', '에코 프로', '에코 프로 플러스', '에코 프로 인디비주얼', '어댑티브'];
+const MODES = {
+    SPORT:1, SPORT_STANDARD:1, SPORT_DYNAMIC:1, SPORT_PLUS:2, SPORT_EXPERT:2, SPORT_INDIVIDUAL:3,
+    COMFORT:4, COMFORT_STANDARD:4, COMFORT_PLUS:5, COMFORT_INDIVIDUAL:6,
+    ECO_PRO:7, ECO_PRO_STANDARD:7, ECO_PRO_EFFICIENT:7, ECO_PRO_PLUS:8, ECO_PRO_INDIVIDUAL:9, ADAPTIVE:10,
+};
+function modeIndex(raw) {
+    if (Number.isInteger(raw)) return raw >= 1 && raw <= 10 ? raw : 0;
+    if (typeof raw !== 'string') return 0;
+    const key = raw.trim().toUpperCase().replace(/\+$/, '_PLUS').replace(/[ -]+/g, '_');
+    if (/^(?:[1-9]|10)$/.test(key)) return Number(key);
+    return Object.prototype.hasOwnProperty.call(MODES, key) ? MODES[key] : 0;
+}
 function flapFor(raw) {
-    if (raw === undefined || raw === null) return null;
-    const n = Number(raw);
-    if (!isNaN(n) && String(raw).trim() !== '') {
-        if (n >= 7 && n <= 9) return 'OEM';         // G30 Flap: ECO Pro family only = OEM (the DME owns it)
-        if ((n >= 1 && n <= 6) || n === 10) return 'OPEN';   // Sport, Sport+, Sport Individual, Comfort, Comfort+, Comfort Individual, Adaptive
-        if (PHEV_FLAP[n]) return PHEV_FLAP[n];     // the plug-in hybrids' own modes (not a G30 M550i)
-        return null;                               // 0, 61-63: initialising / invalid
-    }
-    const s = String(raw).toUpperCase();
-    if (/ECO/.test(s)) return 'OEM';               // G30 Flap: ECO Pro / Eco Pro+ / Eco Pro Individual
-    if (/ELECTRIC|ELEKTR/.test(s)) return 'OEM';
-    if (/SPORT|BOOST|COMFORT|ADAPTIVE|TRAFFIC|HYBRID/.test(s)) return 'OPEN';
-    return null;
+    const i = modeIndex(raw);
+    return !i ? null : i >= 7 && i <= 9 ? 'OEM' : 'OPEN';
 }
-
-/** A readable name for the screen. */
-function modeName(raw) {
-    const N = { 1: '스포츠', 2: '스포츠 플러스', 3: '스포츠 인디비주얼', 4: '컴포트', 5: '컴포트 플러스', 6: '컴포트 인디비주얼',
-        7: '에코 프로', 8: '에코 프로 플러스', 9: '에코 프로 인디비주얼', 10: '어댑티브', SPORT_DYNAMIC: '스포츠', SPORT_EXPERT: '스포츠 플러스',
-        ECO_PRO_EFFICIENT: '에코 프로', 15: '스포츠', 16: '스포츠 인디비주얼', 17: '하이브리드', 18: '하이브리드 에코', 19: '하이브리드 컴포트',
-        20: '일렉트릭', 21: '일렉트릭 인디비주얼', 23: '스포츠 플러스', 28: '스포츠 부스트', PHEV_SPORT_STANDARD: '스포츠',
-        PHEV_SPORT_INDIVIDUAL: '스포츠 인디비주얼', PHEV_SPORT_PLUS: '스포츠 플러스', PHEV_HYBRID_STANDARD: '하이브리드',
-        PHEV_HYBRID_ECO: '하이브리드 에코', PHEV_HYBRID_COMFORT: '하이브리드 컴포트', PHEV_ELECTRIC_STANDARD: '일렉트릭',
-        PHEV_ELECTRIC_INDIVIDUAL: '일렉트릭 인디비주얼', BOOST: '스포츠 부스트' };
-    return N[raw] || (raw == null ? null : String(raw).replace(/_/g, ' ').toLowerCase());
-}
-
-const FAST_HOLD_MS = 5000;
+function modeName(raw) { return NAMES[modeIndex(raw)] || '신호 대기'; }
 
 class AutoFlap {
-    /**
-     * o.controller  Engine Config's Controller (setMode, armedSetting)
-     * o.get(key)    settings; o.rpm() live engine speed or null; o.ignitionOn() the car's state 7 and up; o.log; o.holdMs (15000); o.onChange()
-     */
     constructor(o) {
         this.c = o.controller;
         this.get = o.get;
-        this.set = o.set || (() => {});
-        this.rpm = o.rpm || (() => null);
-        this.ignitionOn = o.ignitionOn || (() => false);
-        this.log = o.log;
-        this._holdMs = o.holdMs || 15000;
-        this._before = null;          // what the steering wheel's shortcut goes back to
-        this.onChange = o.onChange || (() => {});
-        this.desired = 'OEM';
-        this.source = 'start';        // start | press | drive
-        this.drive = null;            // last driving mode (raw)
-        this.paused = false;          // Close paused by the rpm guard
-        this.why = null;              // why paused: 'rpm' (over the limit) | 'nosignal' (DRIVE MODE, no engine speed)
-        this.sent = 'OEM';            // the mode last sent (or simulated)
-        this._timer = null;
-        this._q = Promise.resolve();
-        this._link = this.linkOn ? 'on' : 'off';
-        this.rpmLost = false; // latched after manual CLOSE loses its RPM signal
-        this._mhd = false;            // MHD's flap at the last dmeRead()
-        this._running = false;         // G30 Flap: last tick saw engine speed over HOLD_MIN_RPM
+        this.set = o.set;
+        this.live = o.live;
+        this.enabled = o.enabled;
+        this.now = o.now || (() => process.uptime() * 1000);
+        this.change = o.onChange || (() => {});
+        this.manual = 'OEM';
+        this.sent = 'OEM';
+        this.nextAt = Infinity;
+        this.lastAt = -Infinity;
+        this.fault = false;
+        this.active = false;
+        this.forceRelease = false;
+        this.retry = false;
+        this.paused = false;
+        this.queue = null;
+        this.dirty = false;
+        this.inflight = null;
     }
-
-    get linkOn() { return this.get('driveLink') !== 'off'; }
-    // MHD's DME keeps the setting itself, as its own menu sets it: no hold (it would undo the menu) and no rpm guard
-    get holdOn() { return this.get('hold') !== 'off' && !this.c.mhdFlap; }
-    /** the hold's period: 15 s, or 5 s on "fast" (#342) */
-    get holdMs() { return this.get('hold') === 'fast' ? FAST_HOLD_MS : this._holdMs; }
-    get limit() { const v = Number(this.get('closeLimit')); return v > 0 && !this.c.mhdFlap ? v : null; }
-    get armed() { return !!this.c.armedSetting; }
-
-    /** what goes to the car now */
-    effective() { return this.desired === 'CLOSED' && this.paused ? 'OEM' : this.desired; }
-
-    /** the button lit: 'DRIVE' while the driving mode is followed, else the mode asked for */
-    selected() { return this.linkOn ? 'DRIVE' : this.desired; }
-
-    /** a button: 'OPEN' | 'CLOSED' | 'OEM' (manual, stops following the driving mode) or 'DRIVE' (follow it) */
-    press(mode) {
-        if (mode === 'DRIVE') {
-            if (!this.linkOn) { this._link = 'on'; this.set('driveLink', 'on'); }
-            this.desired = flapFor(this.drive) || 'OEM'; this.source = 'drive';
-        } else {
-            if (this.linkOn) { this._link = 'off'; this.set('driveLink', 'off'); }
-            this.desired = mode; this.source = 'press';
-        }
-        this.rpmLost = false; // a new user choice clears the previous indication
-        if (this.desired === 'CLOSED' && this.source === 'press' && this._blind()) {
-            this.desired = 'OEM';
-            this.rpmLost = true;
-            this.log.warn('manual CLOSE blocked: no valid RPM; requesting OEM');
-        }
-        this._pauseFor(this.desired);
-        return this.apply(true);
+    get linkOn() { const v = this.get('driveLink'); return v === 'on' || v === undefined; }
+    get holdMs() { const v = this.get('hold'); return v === 'off' ? 0 : v === 'on' ? 15000 : 5000; }
+    get limit() {
+        const value = this.get('closeLimit');
+        if (value === 'off') return Infinity;
+        return /^(2500|3000|3500|4000|4500|5000|5500)$/.test(value) ? Number(value) : 4000;
     }
-
-    /** the driving mode changed (or arrived): with the link on, the flap follows it */
-    driveMode(raw) {
-        const prev = this.drive;
-        this.drive = raw;
-        if (!this.linkOn || String(prev) === String(raw)) return null;
-        const m = flapFor(raw);
-        if (!m) return null;
-        this.desired = m; this.source = 'drive';
-        this._pauseFor(m);
-        this.log.info('drive mode ' + modeName(raw) + ' -> ' + m);
-        return this.apply(false);
+    get ready() { return this.enabled() === true && this.c.real === true && !this.c.blocked; }
+    selected() { return this.linkOn ? 'DRIVE' : this.manual; }
+    plan() {
+        const d = this.live();
+        const family = flapFor(d.drive);
+        const running = d.ready === true && Number.isFinite(d.rpm) && d.rpm > 400;
+        const enabled = this.ready && running && family === 'OPEN';
+        const target = !enabled ? 'OEM' : this.linkOn ? 'OPEN' :
+            this.manual === 'CLOSED' && d.rpm >= this.limit ? 'OEM' : this.manual;
+        return { target, enabled, running, family, rpm:d.rpm };
     }
-
-    /** Close wanted right now: paused if over the limit, or (DRIVE MODE) with no engine speed */
-    _pauseFor(m) {
-        this.why = m !== 'CLOSED' ? null : this._over() ? 'rpm' : this.source === 'drive' && this._blind() ? 'nosignal' : null;
-        this.paused = !!this.why;
+    press(action) {
+        if (['OEM', 'CLOSED', 'OPEN', 'DRIVE'].indexOf(action) < 0) return Promise.resolve(false);
+        const p = this.plan();
+        if (action !== 'OEM' && (!this.enabled() || this.c.state.releasePending)) return Promise.resolve(false);
+        if (action !== 'DRIVE' && action !== 'OEM' && !p.enabled) return Promise.resolve(false);
+        this.manual = action === 'DRIVE' ? 'OEM' : action;
+        this.paused = false;
+        this.fault = false;
+        const program = action === 'DRIVE' ? 'on' : 'off';
+        if (this.get('driveLink') !== program) this.set('driveLink', program);
+        this.retry = true;
+        if (action === 'OEM' && (this.c.real || this.active || this.c.state.releasePending)) this.forceRelease = true;
+        return this.tick();
     }
-
-    /** MHD: the setting read from the DME is the one shown; null: not known, none is */
-    observe(mode) {
-        this.sent = this.desired = mode;
-        this.paused = this.rpmLost = false;
-        this.why = null;
-        this.onChange();
+    toggle() { return this.press(this.linkOn ? 'OEM' : 'DRIVE'); }
+    // A transition to OEM must survive a quick restart or a pending reply.
+    release() {
+        this.manual = 'OEM';
+        this.paused = false;
+        if (this.inflight !== 'OEM' && (this.active || this.inflight)) this.forceRelease = true;
+        return this.tick();
     }
-
-    /** the controller looked for the DME and read the flap: MHD's setting is shown, and Drive mode, when on, applied to it */
-    async dmeRead(confirmed) {
-        const was = this._mhd;
-        this._mhd = !!this.c.mhdFlap;
-        if (this._mhd) this.observe(confirmed === 'UNKNOWN' ? null : confirmed);
-        else if (was) this.observe('OEM');           // BMW's job again, as at the start
-        if ((this._mhd || was) && this.linkOn && !this.c.blocked) await this.linkUp();
-    }
-
-    /** the car came up (ignition on): the DME starts on its own strategy, send what is wanted again */
-    linkUp() { if (!this.c.mhdFlap) this.sent = 'OEM'; if (this.linkOn && this.drive != null) { const m = flapFor(this.drive); if (m) { this.desired = m; this.source = 'drive'; } } return this.apply(false); }
-
-    settingsChanged(key) {
-        if (key === 'driveLink') {
-            const v = this.linkOn ? 'on' : 'off';
-            if (v === this._link) return Promise.resolve();     // set by a button press: already applied
-            this._link = v;
-        }
-        if (key === 'driveLink' && this.linkOn && this.drive != null) {
-            const m = flapFor(this.drive);
-            if (m) { this.desired = m; this.source = 'drive'; return this.apply(false); }
-        }
-        if (key === 'driveLink' && !this.linkOn && this.source === 'drive') { this.desired = 'OEM'; this.source = 'press'; return this.apply(false); }
-        if (key === 'hold' || key === 'arm') { this._stop(); if (this.armed && this.holdOn && this.sent !== 'OEM') this._schedule(); }
-        if (key === 'closeLimit') return this.tick();
-        return Promise.resolve();
-    }
-
-    _over() { const r = this.rpm(), l = this.limit; return !!(l && r !== null && r > l); }
-    /** armed, a limit set, and no live engine speed: the guard can't see, so Close is not held */
-    _blind() { return !!(this.armed && this.limit && this.rpm() === null); }
-
-    /** a few times a second: the Close rpm guard and the no-rpm fail-safe */
     tick() {
-        // G30 Flap: the moment the engine starts, send the current mode now instead of waiting for the hold timer.
-        // OPEN is never paused by the Close rpm guard; ECO Pro remains OEM (DME's own strategy).
-        const nowRpm = this.rpm();
-        const engineRun = nowRpm !== null && nowRpm >= HOLD_MIN_RPM;
-        if (engineRun && !this._running && this.linkOn && !this.c.mhdFlap) {
-            const m = flapFor(this.drive);
-            if (m) {
-                this.desired = m; this.source = 'drive'; this._pauseFor(m);
-                this.log.info('engine start: flap ' + m + ' immediately');
-                this.apply(true).catch((e) => this.log.error('engine-start open', e));
-            }
+        const p = this.plan();
+        if (!p.enabled) { this.manual = 'OEM'; this.paused = false; }
+        if (p.target === 'OEM' && this.inflight !== 'OEM' && (this.active || this.inflight)) this.forceRelease = true;
+        this.dirty = true;
+        if (!this.queue) {
+            this.queue = Promise.resolve().then(async () => {
+                try {
+                    while (this.dirty) {
+                        this.dirty = false;
+                        await this.apply();
+                    }
+                } finally { this.queue = null; }
+            });
         }
-        this._running = engineRun;
-        // manual CLOSE without a live engine speed (armed, a limit set): OEM, latched until CLOSE is pressed again,
-        // even if the engine speed returns
-        if (this.source === 'press' && this.desired === 'CLOSED' && this._blind()) {
-            this.rpmLost = true;
-            this.desired = 'OEM';
-            this.paused = false; this.why = null;
-            this._stop(); // prevent any queued HOLD from resending CLOSE
-            this.log.warn('manual CLOSE lost RPM: requesting OEM; manual reselect required');
-            return this.apply(true);
+        return this.queue;
+    }
+    async apply() {
+        const p = this.plan();
+        this.paused = p.enabled && !this.linkOn && this.manual === 'CLOSED' &&
+            (p.rpm >= this.limit || (this.paused && p.rpm > this.limit - 500));
+        const target = this.paused ? 'OEM' : p.target;
+        const release = this.forceRelease || (target === 'OEM' && this.active);
+        const retry = this.retry;
+        this.forceRelease = this.retry = false;
+        if (!release) {
+            if (target === 'OEM' || this.fault || this.c.state.releasePending) return;
+            this.nextAt = this.holdMs ? this.lastAt + this.holdMs : Infinity;
+            if (!retry && this.sent === target && this.now() < this.nextAt) return;
         }
-        if (this.desired !== 'CLOSED' || this.c.mhdFlap) { this.paused = false; this.why = null; return Promise.resolve(); }
-        const r = this.rpm(), l = this.limit;
-        if (!l) { if (this.paused) { this.paused = false; this.why = null; return this.apply(false); } return Promise.resolve(); }
-        if (r === null) {
-            // DRIVE MODE (Eco Pro) without a live engine speed: paused, not latched; comes back below
-            if (this.armed && this.why !== 'nosignal') {
-                this.paused = true; this.why = 'nosignal';
-                this.log.warn('drive mode CLOSE paused: no valid RPM; requesting OEM');
-                return this.apply(false);
-            }
-            return Promise.resolve();
-        }
-        if (this.paused && this.why === 'nosignal' && r >= l - HYST) { this.why = 'rpm'; return Promise.resolve(); }  // signal back, still high
-        if (!this.paused && r > l) { this.paused = true; this.why = 'rpm'; this.log.info('close paused at ' + Math.round(r) + ' rpm'); return this.apply(false); }
-        if (this.paused && r < l - HYST) { this.paused = false; this.why = null; this.log.info('close resumed at ' + Math.round(r) + ' rpm'); return this.apply(false); }
-        return Promise.resolve();
+        const action = release ? 'OEM' : target;
+        this.inflight = action;
+        const t = this.now();
+        let ok = false;
+        try {
+            const guard = action === 'OEM' ? undefined : () => !this.forceRelease && this.plan().target === action;
+            const s = await this.c.setMode(action, guard);
+            ok = !!s && s.accepted === true && s.requested === action;
+        } catch (_) { ok = false; }
+        this.inflight = null;
+        this.active = ok && action !== 'OEM';
+        this.sent = ok ? action : null;
+        this.lastAt = t;
+        this.nextAt = this.active && this.holdMs ? t + this.holdMs : Infinity;
+        if (!ok) this.fault = true; // no blind automatic retry after a partial/unknown result
+        // A release that interrupted a pending request may have already
+        // rolled it back. Resume the programme only after verified hand-back.
+        if (release && ok) this.fault = false;
+        if (release && ok && target !== 'OEM') this.dirty = true;
+        this.change();
     }
-
-    /** Cancel hold: G30 Flap's always-open program ON/OFF (persisted in driveLink). */
-    toggle() {
-        if (this.linkOn) {
-            this.log.info('Cancel: always-open OFF -> OEM');
-            return this.press('OEM');
-        }
-        this.log.info('Cancel: always-open ON -> OPEN');
-        return this.press('DRIVE');
-    }
-
-    /** send the effective mode if it changed (force: a press always sends) */
-    apply(force) {
-        this._q = this._q.then(async () => {
-            let eff = this.effective();
-            if (!force && eff === this.sent) return;
-            this._stop();
-            await this.c.setMode(eff);
-            if (this._mhd && this.c.noMhdFlap) {
-                // the DME doesn't have MHD's command: the same mode by BMW's job, with its rpm guard and hold
-                this._mhd = false;
-                if (this.desired === 'CLOSED' && this.source === 'press' && this._blind()) { this.desired = 'OEM'; this.rpmLost = true; }
-                this._pauseFor(this.desired);
-                eff = this.effective();
-                await this.c.setMode(eff);
-            }
-            this.sent = eff;
-            if (eff !== 'OEM' && this.armed && this.holdOn) this._schedule();
-        }).catch((e) => this.log.error('auto', e)).then(() => this.onChange());
-        return this._q;
-    }
-
-    _schedule() {
-        this._stop();
-        this.nextAt = Date.now() + this.holdMs;
-        this._timer = setTimeout(() => {
-            this._q = this._q.then(async () => {
-                const eff = this.effective();
-                if (eff === 'OEM' || eff !== this.sent || !this.armed || !this.holdOn) return;
-                // only while the engine runs or the ignition is on (diagnosis, standing): otherwise nothing is sent
-                // (requests to a car going to sleep keep it awake: a parked car's sleep errors, the engine unit's
-                // standby current), and the hold carries on when the engine or the ignition is on again
-                const r = this.rpm();
-                if ((r !== null && r > HOLD_MIN_RPM) || this.ignitionOn()) await this.c.setMode(eff);
-                this._schedule();
-            }).catch((e) => this.log.error('hold', e)).then(() => this.onChange());
-        }, this.holdMs);
-    }
-
-    _stop() { clearTimeout(this._timer); this._timer = null; this.nextAt = 0; }
-
-    /** a line for the screen under the state word */
-    note() {
-        const fmt = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-        if (this.rpmLost) return { text: '엔진 rpm 신호 없음 · 순정 요청 · 다시 닫기를 누르세요', warn: true };
-        if (this.desired === 'CLOSED' && this.paused && this.why === 'nosignal') return { text: '엔진 rpm 신호 없음 · 닫기 일시중지 · 차량이 플랩 제어', warn: true };
-        if (this.desired === 'CLOSED' && this.paused) return { text: '닫기 일시중지: ' + fmt(this.limit) + ' rpm 초과 · 차량이 플랩 제어', warn: true };
-        const parts = [];
-        if (this.linkOn) parts.push(this.drive != null && flapFor(this.drive) ? modeName(this.drive) : '주행 모드 기다리는 중');
-        if (!this.linkOn && this.sent !== 'OEM' && this.armed && this.holdOn && this.nextAt) parts.push('유지 중');   // not in DRIVE MODE
-        return parts.length ? { text: parts.join(' · '), warn: false } : null;
+    view() {
+        const p = this.plan();
+        const holding = this.active && !this.fault && !this.c.state.releasePending && this.holdMs > 0 &&
+            !this.paused && p.enabled && p.target === this.sent;
+        let text = '', warn = false;
+        if (this.c.state.releasePending) { text = '순정 복귀 미확인 · 연결 확인 후 순정을 누르세요'; warn = true; }
+        else if (this.c.state.error === 'conflict') { text = '명령값 불일치 · 반복 중지 · 순정 복귀 요청'; warn = true; }
+        else if (this.fault) { text = '요청 실패 · 반복 중지 · 순정 복귀를 확인하세요'; warn = true; }
+        else if (!this.enabled()) text = '실제 제어 꺼짐';
+        else if (!p.running) text = '시동 및 회전수 신호 대기';
+        else if (!p.family) text = '주행 모드 신호 대기 · 제어 중지';
+        else if (p.family === 'OEM') text = '에코 프로 · 순정 제어';
+        else if (!this.ready) { text = '제어기 두 대 확인 대기'; warn = true; }
+        else if (this.paused) text = '닫기 일시 중지 · 순정 제어';
+        else if (holding) text = '양쪽 요청 수락 · ' + this.holdMs / 1000 + '초 간격 재전송';
+        else if (p.target === 'OEM') text = '순정 제어';
+        else if (this.active) text = '한 번 전송 · 반복 안 함';
+        else text = '요청 대기';
+        return { requested:this.paused ? 'OEM' : p.target, selected:this.selected(), holdSeconds:this.holdMs / 1000,
+            running:p.running, holding, note:{text, warn}, driveName:modeName(this.live().drive) };
     }
 }
-
-module.exports = { AutoFlap, flapFor, modeName, HYST };
+module.exports = { AutoFlap, flapFor, modeName };

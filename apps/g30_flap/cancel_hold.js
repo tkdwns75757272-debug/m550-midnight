@@ -1,251 +1,276 @@
 'use strict';
-/*
- * cancel_hold.js - EXPERIMENTAL, ships Off (setting "Steering wheel: hold Cancel"): HOLD the cruise
- * control's Cancel key 4 s (or 2 or 3, its own setting) -> xDrive off; hold it again -> back on (where "xDrive on" is offered).
- * Or (the setting's "flap", #342) the exhaust flap: Open, and back to what was chosen before. That one runs with the
- * ignition on, driving too (flapWindow): it only reads the BDC, and the flap's own command is the app's usual one.
- * The switch runs through XDriveControl.triggerToggle(), which enforces the SAME gate (Stationary: speed < 0.5, the
- * "xDrive control" setting, a live diagnostic link), so this never fires while the car moves.
- *
- * How the press is seen: the head unit gets no event for these keys (they are not among the
- * steering-wheel buttons the MGU receives). The BDC (body domain controller, 0x40) reads the MFL
- * keys over LIN and reports them by UDS 22, under a DID that depends on the BDC variant:
- *   - BDC_G05: 0xE4B4 LENKRAD_MFL_TASTEN, 18 one-byte fields; STAT_FGR_OFF (index 5) is the
- *     Cancel key, 00 / 01 pressed (STAT_FGR_LIM, index 15, is LIM: not used, it switches the
- *     speed limiter on). Seen on a G01 X3 M40i: 22 D0 81 -> 7F 22 31, then E4B4.
- *   - BDC_G11: 0xD081 LENKRAD_MFL, 14 one-byte fields, none documented as Cancel.
- * D081 is tried first, E4B4 when it is refused. This module polls every 250 ms through the kit's
- * ReadOnlyDiag, which can only send reads (no session, no write can leave through it), and only
- * while the setting is on, xDrive (experimental) is on, the ignition is on and the car is
- * stationary (the gate's own speed check): the switch cannot fire anywhere else, and with the
- * ignition off nothing is sent, so the car's network is never kept awake by it.
- *
- * On E4B4 the Cancel byte is known. On D081 (or if E4B4's byte is not the one on a wheel) the key
- * is LEARNED once: Settings -> "Steering wheel: hold Cancel" -> Learn, then hold Cancel ~3 s and
- * release. The fields that changed while held AND went back on release become the key's signature
- * (a field that stays set after release is a latch, not the key, and is left out). Every change of
- * the BDC's bytes is logged ("wheel E4B4 ..."), so the log shows what each key does.
- *
- * Only the hold is used: a short press can fall between two polls.
- */
-const BDC = 0x40;
-const DIDS = [0xD081, 0xE4B4];         // BDC_G11 LENKRAD_MFL, BDC_G05 LENKRAD_MFL_TASTEN
-// The trigger key is Cancel (cruise OFF / interrupt): on its own it does nothing when the cruise
-// control is not running. LIM is not used: it switches the speed limiter on.
-const KNOWN = { 0xE4B4: [[5, 0x01]] };  // STAT_FGR_OFF = 01 (pressed); STAT_FGR_LIM would be [15, 01]
-const DID_SGBD_INDEX = 0xF150;
-const POLL_MS = 250;
-const HOLD_MS = 4000;                  // hold the key this long -> fire (xDrive off / back on), unless the setting says 2 or 3 s
-const HOLDS = ['2', '3', '4'];         // seconds (setting xdriveWheelHold, #342: the first read of the key can come a second late)
-const LEARN_HOLD_MS = 1500;            // learn: the same change held this long is the candidate
-const LEARN_RELEASE_MS = 20000;        // learn: ...and some of it must go back within this
-const REARM_MS = 3000;                 // ignore holds for this long after a fire
-const WAKE_MS = 10000;                 // retry a BDC that stopped answering (ignition off, asleep)
-const SETTING = 'xdriveWheel';         // off | learn | on (xDrive) | flap (the exhaust flap, #342)
-const SIGNATURE = 'xdriveWheelKey';      // learned "E4B4:index=value,..." (hex values; no prefix = D081), kept in settings.json
 
-const hx = (b) => ('0' + (b & 0xFF).toString(16)).slice(-2).toUpperCase();
-const hexOf = (bytes) => bytes.map(hx).join(' ');
-const didHex = (d) => d.toString(16).toUpperCase();
-/** "E4B4:15=01" -> { did: 0xE4B4, sig: [[15, 1]] }; "3=01" (0.2.x) is a D081 signature */
-function parseStored(s) {
-    if (typeof s !== 'string' || !s) return null;
-    const m = /^([0-9A-Fa-f]{4}):(.*)$/.exec(s);
-    const sig = parseSignature(m ? m[2] : s);
-    return sig ? { did: m ? parseInt(m[1], 16) : 0xD081, sig } : null;
-}
+// Flap shortcut only. ReadOnlyDiag never writes to the BDC. Settings keep the
+// original wheel keys for compatibility. No other action is dispatched here.
+const BDC = 0x40;
+// D081 has no documented Cancel field. Do not infer one from changing bytes.
+const DIDS = Object.freeze([0xE4B4]);
+const POLL_MS = 250, MAX_GAP_MS = 410, READ_MS = 220;
+const HOLD_MS = 3000, HOLDS = ['2', '3', '4'];
+const LEARN_MS = 45000, RELEASE_MS = 10000;
+const SETTING = 'xdriveWheel', DURATION = 'xdriveWheelHold', KEY = 'xdriveWheelKey';
+const didHex = d => d.toString(16).toUpperCase();
+const hx = n => ('0' + n.toString(16)).slice(-2).toUpperCase();
+const formatSignature = sig => sig.map(p => p[0] + '=' + hx(p[1])).join(',');
+
+// Accept just one digital switch. Do not salvage a partial, truncated or
+// composite binding. On E4B4 only STAT_FGR_OFF is Cancel; LIM is a different key.
 function parseSignature(s) {
-    if (typeof s !== 'string' || !s) return null;
-    const out = s.split(',').map((p) => p.split('=')).filter((p) => p.length === 2)
-        .map((p) => [parseInt(p[0], 10), parseInt(p[1], 16)]).filter((p) => p[0] >= 0 && p[1] >= 0);
-    return out.length ? out : null;
+    return s === '5=01' ? [[5, 1]] : null;
 }
-const formatSignature = (sig) => sig.map((p) => p[0] + '=' + hx(p[1])).join(',');
+function parseStored(s) {
+    return typeof s === 'string' && s.toUpperCase() === 'E4B4:5=01'
+        ? { did:DIDS[0], sig:[[5, 1]] } : null;
+}
+function bytesValid(b) {
+    if (!Array.isArray(b) && !(b instanceof Uint8Array)) return false;
+    for (let i = 0; i < b.length; ++i) {
+        if (!Number.isInteger(b[i]) || b[i] < 0 || b[i] > 255) return false;
+    }
+    return true;
+}
 
 class CancelHold {
-    /** opts: { fire: () => Promise, armed: () => bool (xDrive control on), window: () => bool (ignition on and
-     *  stationary), quiet?: () => bool (skip this poll), now?, link? (ReadOnlyDiag-like), setTimer? } */
+    // window() is a positive check for foreground, stationary and ignition.
+    // flapWindow() is the live operating window after explicit enrolment.
     constructor(ctx, opts) {
         this.ctx = ctx;
-        this.log = ctx.log;
         this.settings = ctx.settings;
-        this.fire = opts.fire;
-        this.armed = opts.armed || (() => true);
-        this.window = opts.window || (() => true);
-        // the exhaust flap's shortcut (#342): its action, and when it is read (the ignition on, at any speed)
-        this.fireFlap = opts.fireFlap || (() => null);
+        this.window = opts.window || (() => false);
         this.flapWindow = opts.flapWindow || this.window;
-        this.quiet = opts.quiet || (() => false);   // another request of this app is out: skip this poll
-        this.paused = false;            // the setting is on but the ignition is off or the car moves
-        this.now = opts.now || (() => Date.now());
+        this.fireFlap = opts.fireFlap;
+        this.quiet = opts.quiet || (() => false);
+        this.now = opts.now || (() => process.uptime() * 1000);
         this.link = opts.link || null;
-        this.setTimer = opts.setTimer || ((fn, ms) => { const t = setInterval(fn, ms); if (t.unref) t.unref(); return t; });
-        this.timer = null;
-        this.polling = false;
-        this.supported = null;          // false: the BDC refused every DID (this BDC does not report the MFL keys)
-        this.didAt = 0;                 // index in DIDS being tried / used
-        this.bdcIndex = null;
-        this.bytes = null;              // last D081 data (14 bytes)
-        this.idle = null;               // D081 with no button pressed (taken when polling / learning starts)
-        this.downAt = 0;                // the key held since
-        this.firedFor = 0;
-        this.blockedUntil = 0;
-        this.learn = null;              // { key, candidate, since, heldAt }
-        this.lastWake = 0;
-        this.note = null;
+        this.setTimer = opts.setTimer || ((fn, ms) => {
+            const timer = setInterval(fn, ms);
+            if (timer.unref) timer.unref();
+            return timer;
+        });
+        this.started = this.closed = this.polling = this.firing = false;
+        this.epoch = 0;
+        this.retryAt = 0;
+        this.saving = false;
+        this._configure(false);
     }
 
-    get mode() { const m = this.settings && this.settings.get(SETTING); return m === 'learn' || m === 'on' || m === 'flap' ? m : 'off'; }
-    /** what the hold does: 'xDrive off / on' or '상시 열림 ON/OFF' */
-    get action() { return this.mode === 'flap' ? 'exhaust flap open / back' : 'xDrive off / on'; }
-    /** how long the key has to be held, ms */
-    get holdMs() { const s = String(this.settings && this.settings.get('xdriveWheelHold')); return HOLDS.indexOf(s) >= 0 ? Number(s) * 1000 : HOLD_MS; }
-    get did() { return DIDS[this.didAt]; }
-    /** The key's signature for the DID in use: learned for it, else the documented one (E4B4). */
-    get signature() {
-        const st = parseStored(this.settings && this.settings.get(SIGNATURE));
-        if (st && st.did === this.did) return st.sig;
-        return KNOWN[this.did] || null;
+    get mode() {
+        const value = this.settings.get(SETTING);
+        return value === 'learn' || value === 'flap' ? value : 'off';
     }
-    /** Poll only when it can matter: learning, or the gesture on with xDrive control on; and only with the
-     *  ignition on and the car stationary. */
-    active() {
-        const wanted = this.mode === 'learn' || this.mode === 'flap' || (this.mode === 'on' && this.armed());
-        const open = wanted && !!(this.mode === 'flap' ? this.flapWindow() : this.window());
-        if (wanted && !open !== this.paused) {
-            this.paused = !open;
-            this.log.info('wheel: ' + (this.paused ? (this.mode === 'flap' ? 'paused (ignition off)' : 'paused (ignition off or moving)') : 'polling the BDC'));
-            if (this.paused) { this.downAt = 0; this.learn = null; }
-        }
-        if (!wanted) this.paused = false;
-        return open;
+    get holdMs() {
+        const seconds = String(this.settings.get(DURATION));
+        return HOLDS.indexOf(seconds) < 0 ? HOLD_MS : Number(seconds) * 1000;
     }
+    get did() { return DIDS[0]; }
+    get signature() { return this.binding && this.binding.sig; }
 
+    _reset() {
+        this.last = this.downAt = null;
+        this.samples = this.upCount = 0;
+        this.released = false;
+        this.idle = null;
+        this.held = false;
+    }
+    _configure(explicit) {
+        ++this.epoch;
+        this._reset();
+        this.binding = parseStored(this.settings.get(KEY));
+        this.deadline = explicit && this.mode === 'learn' ? this.now() + LEARN_MS : null;
+        this.supported = null;
+        this.misses = 0;
+        this.paused = false;
+        this.note = '';
+        this.learning = false;
+    }
     start() {
-        if (this.settings && this.settings.onChange) {
-            this.settings.onChange((key, value) => {
-                if (key !== SETTING) return;
-                this.idle = null; this.learn = null; this.downAt = 0; this.note = null;
-                if (this.supported === false) { this.supported = null; this.didAt = 0; this.bytes = null; }   // a settings change checks the BDC again
-                this.log.info('wheel: Cancel hold ' + value);
-            });
-        }
-        const st = parseStored(this.settings && this.settings.get(SIGNATURE));
-        this.log.info('wheel: Cancel hold ' + this.mode + (st ? ' (learned ' + didHex(st.did) + ':' + formatSignature(st.sig) + ')' : ' (E4B4: byte 6 known; D081: to be learned)'));
-        this.timer = this.setTimer(() => { this.poll().catch((e) => this.log.warn('wheel poll: ' + e)); }, POLL_MS);
+        if (this.started || this.closed) return;
+        // A saved "learn" is an interrupted session, never a new invitation.
+        const m = this.settings.get(SETTING);
+        if (m === 'learn' || (m && m !== 'off' && m !== 'flap')) this.settings.set(SETTING, 'off');
+        this._configure(false);
+        this.started = true;
+        this.settings.onChange((key, value) => {
+            if (this.closed || [SETTING, DURATION, KEY, 'arm', 'demo'].indexOf(key) < 0) return;
+            const explicit = key === SETTING && value === 'learn';
+            this._configure(explicit);
+            if (this.mode === 'learn' && !explicit && !this.saving) this.settings.set(SETTING, 'off');
+        });
+        this.timer = this.setTimer(() => this.poll().catch(() => this._interrupt()), POLL_MS);
+    }
+    stop() {
+        this.closed = true;
+        ++this.epoch;
+        if (this.timer != null) clearInterval(this.timer);
+        this.timer = null;
+        this._reset();
+    }
+    _interrupt() {
+        ++this.epoch;
+        this._reset();
+    }
+    _cancelLearning(note) {
+        this.settings.set(SETTING, 'off');
+        this.note = note;
     }
 
-    stop() { if (this.timer) clearInterval(this.timer); this.timer = null; }
+    active() {
+        if (!this.started || this.closed || this.supported === false || this.mode === 'off') return false;
+        if (this.mode === 'learn') {
+            if (this.deadline === null || this.now() >= this.deadline) {
+                this._cancelLearning('학습 시간 초과 · 설정에서 학습을 다시 선택하세요');
+                return false;
+            }
+            // Give the driver time to return from the settings sheet. Losing
+            // foreground or moving after sampling starts cancels learning.
+            this.paused = this.window() !== true;
+            if (this.paused && this.learning) this._cancelLearning('학습 중지 · 정차 후 다시 선택하세요');
+            return !this.paused && this.mode === 'learn';
+        }
+        this.paused = this.flapWindow() !== true;
+        return !!this.binding && !this.paused && typeof this.fireFlap === 'function';
+    }
 
     async _link() {
-        if (this.link) return this.link;
-        const { ReadOnlyDiag } = require('./kit/readonly-diag');   // the kit is vendored at build time
-        this.link = await new ReadOnlyDiag(this.ctx.signals, this.log, { gapMs: 25 }).init();
+        if (!this.link) {
+            const { ReadOnlyDiag } = require('./kit/readonly-diag');
+            this.link = await new ReadOnlyDiag(this.ctx.signals, this.ctx.log, {gapMs:25}).init();
+        }
         return this.link;
     }
-
-    /** One 22 D0 81 to the BDC; the reply drives learning and the hold. */
     async poll() {
-        if (this.polling || this.supported === false || !this.active() || this.quiet()) return;
+        if (this.closed || !this.started) return;
+        try {
+            if (!this.active() || this.firing || this.polling || this.quiet()) {
+                this._interrupt();
+                return;
+            }
+        } catch (_) { this._interrupt(); return; }
         this.polling = true;
+        const epoch = this.epoch, did = this.did;
+        ++this.misses;
         try {
             const link = await this._link();
-            if (!link.available) return;
-            if (link.silent && link.silent(BDC) && this.now() - this.lastWake >= WAKE_MS) { this.lastWake = this.now(); link.wake(BDC); }
-            if (this.bdcIndex === null) {
-                const id = await link.read(BDC, DID_SGBD_INDEX);
-                if (id && id[0] === 0x62) { this.bdcIndex = hexOf(id.slice(3)).replace(/ /g, '').replace(/^0+(?=.{6})/, ''); this.log.info('wheel: BDC ' + this.bdcIndex); }
+            if (epoch !== this.epoch) return;
+            if (!link.available || !this.active() || this.quiet()) return this._interrupt();
+            const begin = this.now();
+            if (link.silent && link.silent(BDC)) {
+                if (begin < this.retryAt || !link.wake) return this._interrupt();
+                this.retryAt = begin + 10000;
+                link.wake(BDC);
             }
-            this.onReply(await link.read(BDC, this.did));
+            const data = await link.read(BDC, did, READ_MS);
+            if (epoch !== this.epoch) return;
+            const age = this.now() - begin;
+            if (!Number.isFinite(age) || age < 0 || age > READ_MS || !link.available) return this._interrupt();
+            this.onReply(data);
+        } catch (_) {
+            if (epoch === this.epoch) this._interrupt();
         } finally { this.polling = false; }
     }
 
-    /** A D081 reply (or null / undefined when none came). Exposed for the tests. */
     onReply(uds) {
-        if (!uds || !uds.length) return;                       // no answer: keep the state, try again
-        const did = this.did, name = didHex(did);
-        if (uds[0] === 0x7F) {
-            if (this.supported !== true && this.didAt + 1 < DIDS.length) {
-                this.log.info('wheel: BDC refused 22 ' + name + ' (7F 22 ' + hx(uds[2]) + '), trying ' + didHex(DIDS[this.didAt + 1]));
-                this.didAt++;
-                this.idle = null; this.bytes = null;
-                return;
-            }
+        if (!this.active() || this.quiet() || this.firing || !bytesValid(uds)) return this._interrupt();
+        const now = this.now();
+        if (uds.length === 3 && uds[0] === 0x7F && uds[1] === 0x22 &&
+                [0x11, 0x12, 0x31].indexOf(uds[2]) >= 0) {
+            this._interrupt();
             this.supported = false;
-            this.note = '이 BDC는 스티어링 휠 버튼을 보고하지 않습니다 (NRC ' + hx(uds[2]) + ')';
-            this.log.warn('wheel: BDC refused 22 ' + name + ' (7F 22 ' + hx(uds[2]) + ') - Cancel gesture unavailable');
+            this.note = '이 차량의 캔슬 버튼을 확인할 수 없습니다 · 화면 버튼을 사용하세요';
             return;
         }
-        if (uds[0] !== 0x62 || uds[1] !== (did >> 8) || uds[2] !== (did & 0xFF)) return;
-        if (this.supported !== true) this.log.info('wheel: BDC reports the MFL keys in ' + name + (KNOWN[did] ? ' (Cancel byte known)' : ' (Cancel byte to be learned)'));
+        if (uds.length !== 21 || uds[0] !== 0x62 || uds[1] !== (this.did >> 8) ||
+                uds[2] !== (this.did & 255) || !Number.isFinite(now)) return this._interrupt();
+        if (this.last !== null && (now - this.last < 60 || now - this.last > MAX_GAP_MS)) this._interrupt();
+        this.last = now;
         this.supported = true;
-        const bytes = uds.slice(3), now = this.now();
-        if (!this.bytes || hexOf(bytes) !== hexOf(this.bytes)) this.log.info('wheel ' + name + ' ' + hexOf(bytes));
-        this.bytes = bytes;
-        if (!this.idle) { this.idle = bytes.slice(); this.log.info('wheel: idle ' + name + ' ' + hexOf(bytes)); return; }
-        if (this.mode === 'learn') this._learn(bytes, now);
-        else if (this.mode === 'on' || this.mode === 'flap') this._hold(bytes, now);
-    }
-
-    _diff(bytes) { const out = []; bytes.forEach((b, i) => { if (b !== this.idle[i]) out.push([i, b]); }); return out; }
-
-    _learn(bytes, now) {
-        const diff = this._diff(bytes), key = formatSignature(diff);
-        const L = this.learn;
-        if (!L || !L.heldAt) {
-            // waiting for one change held LEARN_HOLD_MS
-            if (!diff.length) { this.learn = null; this.note = '캔슬을 약 3초 누르고 있다가 놓으세요'; return; }
-            if (!L || L.key !== key) { this.learn = { key, candidate: diff, since: now, heldAt: 0 }; return; }
-            if (now - L.since >= LEARN_HOLD_MS) { L.heldAt = now; this.note = '확인됨 · 이제 캔슬에서 손을 떼세요'; this.log.info('wheel: learn candidate ' + key); }
+        this.misses = 0;
+        const data = uds.slice(3);
+        if (this.mode === 'learn') {
+            this.learning = true;
+            return this._learn(data, now);
+        }
+        const value = data[this.signature[0][0]];
+        if ((value !== 0 && value !== 1) || data[15] !== 0) return this._interrupt();
+        if (value === 0) {
+            this.downAt = null;
+            this.samples = 0;
+            this.released = ++this.upCount >= 2;
             return;
         }
-        // held: the fields that go back to idle on release are the button
-        const back = L.candidate.filter((p) => bytes[p[0]] === this.idle[p[0]]);
-        if (back.length) {
-            const latched = L.candidate.filter((p) => back.indexOf(p) < 0);
-            this.log.info('wheel: learned Cancel = ' + formatSignature(back) + (latched.length ? ' (latched, left out: ' + formatSignature(latched) + ')' : ''));
-            this.settings.set(SIGNATURE, didHex(this.did) + ':' + formatSignature(back));
-            // (to the xDrive switch with xDrive on, else to the exhaust flap's shortcut)
-            this.settings.set(SETTING, this.armed() ? 'on' : 'flap');   // resets learn / idle through onChange
-            this.note = '캔슬 학습 완료 · 캔슬 ' + this.holdMs / 1000 + '초 길게: ' + this.action;
-        } else if (now - L.heldAt >= LEARN_RELEASE_MS) {
-            this.log.warn('wheel: learn failed - ' + L.key + ' did not go back after release (a latch, not the button)');
-            this.learn = null;
-            this.note = '학습 실패: 누르고 놓아도 값이 남습니다 · 다시 시도하세요';
-        }
+        this.upCount = 0;
+        if (!this.released) return; // start-up, interruption or already fired
+        if (!this._held(now, this.holdMs)) return;
+        this._reset(); // another toggle needs an observed release, even on failure
+        this.firing = true;
+        const done = () => { this.firing = false; };
+        try {
+            Promise.resolve(this.fireFlap()).then(done, () => {
+                done();
+                this.ctx.log.warn('캔슬 버튼 요청 실패');
+            });
+        } catch (_) { done(); }
     }
 
-    _hold(bytes, now) {
-        const sig = this.signature;
-        const down = !!sig && sig.every((p) => bytes[p[0]] === p[1]);
-        if (!down) { this.downAt = 0; return; }
-        if (!this.downAt) { this.downAt = now; this.log.info('wheel: Cancel down'); }
-        if (now < this.blockedUntil || this.firedFor === this.downAt) return;
-        if (now - this.downAt >= this.holdMs) {
-            this.firedFor = this.downAt;
-            this.blockedUntil = now + REARM_MS;
-            this.log.info('wheel: Cancel held ' + (now - this.downAt) + ' ms -> ' + this.action);
-            const fire = this.mode === 'flap' ? this.fireFlap : this.fire;
-            Promise.resolve().then(() => fire()).catch((e) => this.log.error('wheel fire', e));
-        }
+    _held(now, duration) {
+        if (this.downAt === null) this.downAt = now;
+        ++this.samples;
+        return now - this.downAt >= duration && this.samples >= Math.ceil(duration / POLL_MS);
     }
 
-    /** Kept for main.js: the hold is finished by the poll replies, nothing to do per frame. */
+    _learn(data, now) {
+        // Learn a stable neutral baseline, then a single digital change. Ignore
+        // ambiguous chords, LIM, latches, partial releases and late replies.
+        if ((data[5] !== 0 && data[5] !== 1) || data[15] !== 0) return this._interrupt();
+        if (!this.idle) {
+            if (data[5] !== 0) return;
+            this.idle = data.slice();
+            this.upCount = 1;
+            return;
+        }
+        for (let i = 0; i < data.length; ++i) {
+            if (i !== 5 && this.idle[i] !== data[i]) return this._interrupt();
+        }
+        if (!this.released) {
+            if (data[5]) return this._interrupt();
+            this.released = ++this.upCount >= 3;
+            return;
+        }
+        if (this.downAt !== null && now - this.downAt >= RELEASE_MS) return this._interrupt();
+        if (data[5]) {
+            if (this.downAt !== null && this.upCount !== 0) return this._interrupt();
+            this.upCount = 0;
+            this.held = this._held(now, HOLD_MS);
+            return;
+        }
+        if (this.downAt === null) return;
+        if (!this.held) return this._interrupt();
+        if (++this.upCount < 2) return;
+        const key = didHex(this.did) + ':5=01';
+        this.saving = true;
+        try {
+            this.settings.set(KEY, key);
+            this.settings.set(SETTING, this.settings.get(KEY) === key ? 'flap' : 'off');
+        } finally { this.saving = false; }
+    }
+
     tick() {}
-
-    /** For the screen. */
     view() {
-        const sig = this.signature;
+        const time = this.holdMs / 1000;
         let text;
-        if (this.supported === false) text = this.note;
-        else if (this.mode === 'off') text = '캔슬 길게: 꺼짐 (설정)';
-        else if (this.paused) text = this.mode === 'flap' ? '캔슬 길게: 시동 켜짐을 기다리는 중' : '캔슬 길게: 시동 켜짐과 정차를 기다리는 중';
-        else if (this.mode === 'learn') text = this.note || '학습: 캔슬을 약 3초 누르고 있다가 놓으세요';
-        else if (this.supported === null) text = 'BDC에서 스티어링 휠 버튼을 찾는 중...';
-        else if (!sig) text = '캔슬 학습 전 · 설정 > 스티어링 휠: 캔슬 길게 누르기 > 학습';
-        else if (this.downAt) text = '캔슬 누르는 중 ' + Math.min(this.holdMs / 1000, Math.floor((this.now() - this.downAt) / 1000)) + ' / ' + (this.holdMs / 1000) + '초';
-        else text = this.note || (this.mode === 'flap' ? '캔슬을 ' + this.holdMs / 1000 + '초 길게: 상시 열림 ON/OFF' : '캔슬을 ' + this.holdMs / 1000 + '초 길게: xDrive 꺼짐/복귀');
-        return { mode: this.mode, learned: !!sig, text, bdc: this.bdcIndex, did: didHex(this.did), raw: this.bytes ? hexOf(this.bytes) : null };
+        if (this.mode === 'off') text = this.note || '캔슬 길게 누르기 꺼짐';
+        else if (this.supported === false) text = this.note;
+        else if (this.misses >= 5 && !this.paused) text = '캔슬 신호 없음 · 화면 버튼을 사용하세요';
+        else if (this.mode === 'learn') {
+            if (this.paused) text = '정차 후 배기 플랩 화면으로 돌아오세요';
+            else if (!this.released) text = '버튼에서 손을 떼고 기다리세요';
+            else if (this.held) text = '확인 중 · 캔슬에서 손을 떼세요';
+            else text = '캔슬만 3초간 누르고 안내에 따라 놓으세요';
+        } else if (!this.binding) text = '설정에서 캔슬 버튼을 먼저 학습하세요';
+        else if (this.paused) text = '캔슬 버튼 사용 대기 중';
+        else if (this.downAt !== null) text = '캔슬 누르는 중 · ' + Math.min(time, Math.max(0, Math.floor((this.now() - this.downAt) / 1000))) + ' / ' + time + '초';
+        else text = '캔슬 ' + time + '초 · 상시 열림 켜기 및 끄기';
+        return {mode:this.mode, learned:!!this.binding, text, bdc:null, did:didHex(this.did), raw:null};
     }
 }
 

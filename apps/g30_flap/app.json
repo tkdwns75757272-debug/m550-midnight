@@ -1,14 +1,13 @@
 {
   "id": "g30_flap",
   "title": "G30 배기 플랩",
-  "description": "G30 M550i 맞춤 배기 플랩 제어. 에코 프로 계열만 빼고 모든 주행 모드에서 양쪽 플랩을 항상 열어 둡니다. 엔진 시동 순간 바로 열림 신호를 보내고 5초마다 다시 보냅니다. 스티어링 휠 캔슬을 길게 눌러 상시 열림을 켜고 끕니다(끄면 순정). Engine Config(live_adjustments) 기반 변형.",
-  "version": "0.1.0",
+  "description": "G30 M550i의 배기 플랩 두 개에 열기·닫기·순정 복귀를 요청합니다. 상시 열림에서는 에코 프로 계열을 제외하고 열림을 요청합니다. 실제 제어는 기본 꺼짐이며 두 제어기의 응답은 실제 플랩 위치를 보증하지 않습니다.",
+  "version": "0.2.0",
   "vendor": "custom",
   "loggingId": "G30F",
   "iconGlyph": "sliders",
   "mguHmi": [
-    "ID7",
-    "ID8"
+    "ID7"
   ],
   "requires": {
     "idrive7-renderd": "2.1.18",
@@ -31,8 +30,7 @@
       "statusCarSpeed2": "rs"
     },
     "de.bmw.infrastructure.VehicleInformation": {
-      "statusGearboxDrive": "s",
-      "DataPowerTrain2": "s"
+      "statusGearboxDrive": "s"
     },
     "de.bmw.infrastructure.VehicleCondition": {
       "VehicleCondition": "s",
@@ -40,25 +38,6 @@
     },
     "de.bmw.infotainment.drivingexcitement.FES": {
       "statusFESVehicleDynamicSwitchHMI": "rs"
-    },
-    "de.bmw.infotainment.vehicle.CDS2": {
-      "_optional": "xDrive live: g and yaw rate",
-      "statusLongitudinalAccelerationMassCenter": "rs",
-      "statusLateralAccelerationMassCenter": "rs",
-      "statusYawVelocityVehicle": "rs"
-    },
-    "de.bmw.infrastructure.analytics.BasicDataSet": {
-      "_optional": "xDrive live: the front / rear split",
-      "basicDataSet": "s"
-    },
-    "de.bmw.powertrain.Powertrain": {
-      "_optional": "xDrive live: wheel slip",
-      "ActualValueRPMWheel": "s"
-    },
-    "de.bmw.chassis.SteeringAngle": {
-      "_optional": "xDrive live: the steering wheel",
-      "ActualSteeringAngleDriver": "s",
-      "actualSteeringAngleDriverNoCRC": "s"
     }
   },
   "screens": [
@@ -84,14 +63,16 @@
           "상시 열림"
         ],
         [
-          "BTN_PAGE",
-          "다음 페이지"
-        ],
-        [
           "BTN_SETTINGS",
           "설정"
         ]
       ]
+    },
+    {
+      "name": "SETTINGS",
+      "kind": "settings",
+      "title": "설정",
+      "settings": true
     }
   ],
   "settings": [
@@ -99,41 +80,42 @@
       "key": "arm",
       "label": "G30 배기 플랩 · 실제 제어",
       "type": "choice",
-      "default": "on",
+      "default": "off",
       "options": [
         [
           "off",
-          "꺼짐 · 시뮬레이션만"
+          "꺼짐 · 차량 제어 안 함"
         ],
         [
           "on",
-          "켜짐 · 양쪽 실제 플랩"
+          "켜짐 · 양쪽 제어기 사용"
         ]
-      ]
+      ],
+      "reset": 1
     },
     {
       "key": "hold",
-      "label": "열림 신호 다시 보내기",
+      "label": "열기·닫기 재전송 간격",
       "type": "choice",
       "default": "fast",
       "options": [
         [
-          "on",
-          "켜짐 · 15초마다"
+          "fast",
+          "5초 (기본)"
         ],
         [
-          "fast",
-          "켜짐 · 5초마다 (추천)"
+          "on",
+          "15초"
         ],
         [
           "off",
-          "꺼짐 · 약 20초 뒤 차량이 제어"
+          "반복 안 함"
         ]
       ]
     },
     {
       "key": "closeLimit",
-      "label": "수동 닫기: 순정 전환 기준",
+      "label": "수동 닫기 · 순정 복귀 회전수",
       "type": "choice",
       "default": "4000",
       "options": [
@@ -173,23 +155,24 @@
     },
     {
       "key": "xdriveWheel",
-      "label": "스티어링 휠: 캔슬 길게 누르기",
+      "label": "스티어링 휠 · 캔슬 길게 누르기",
       "type": "choice",
-      "default": "learn",
+      "default": "off",
       "options": [
         [
           "off",
-          "꺼짐 · 캔슬 안 읽음"
+          "꺼짐"
         ],
         [
           "learn",
-          "학습 · 캔슬 약 3초 누르고 놓기"
+          "학습 · P단 정차 후 선택"
         ],
         [
           "flap",
-          "상시 열림 ON/OFF"
+          "상시 열림 켜기·끄기"
         ]
-      ]
+      ],
+      "reset": 1
     },
     {
       "key": "xdriveWheelHold",
@@ -259,7 +242,7 @@
       "options": [
         [
           "auto",
-          "GPU 60fps (기본)"
+          "자동 · 그래픽 가속 우선"
         ],
         [
           "software",
@@ -275,21 +258,24 @@
       "options": [
         [
           "auto",
-          "자동"
+          "자동 · 실제 제어가 꺼져 있고 신호가 없을 때"
         ],
         [
           "on",
-          "항상"
+          "데모 전용 · 실제 제어 중지"
         ],
         [
           "off",
-          "안 씀"
+          "데모 안 씀"
         ]
       ]
     }
   ],
-  "config": {
-    "bm3MarkerAddress": "807FFE50"
-  },
-  "autostart": true
+  "autostart": true,
+  "strings": {
+    "ko_KR": {
+      "SID_G30_FLAP_REPO_CREDITS_TITLE": "iDrive 7 맞춤 앱 · 원본 프로젝트",
+      "SID_G30_FLAP_REPO_CREDITS_LINK": "깃허브 · github.com/cauliflowermossgrape/idrive7-apps"
+    }
+  }
 }
