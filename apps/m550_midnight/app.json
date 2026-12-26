@@ -1,10 +1,10 @@
 {
   "id": "m550_midnight",
   "title": "M550i Midnight",
-  "description": "Compact twin gauges in a vacant ID7 map slot, plus native iDrive instruments. No full panel or HUD output. Off until confirmed in Park.",
+  "description": "G30 large twin dials for a stationary 15-second fit check, plus native iDrive instruments and an optional compact map theme. Check stock indicators in Park.",
   "vendor": "custom",
   "loggingId": "M55N",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "autostart": true,
   "shared": [
     "cluster_render_client.js"
@@ -66,8 +66,13 @@
         ],
         [
           "button",
-          "PREVIEW",
-          "P단 계기판 미리보기"
+          "SIDES",
+          "좌우 대형 원형 · P단 미리보기"
+        ],
+        [
+          "button",
+          "STOP",
+          "표시 중지 및 자동 실행 끄기"
         ],
         [
           "button",
@@ -76,13 +81,13 @@
         ],
         [
           "button",
-          "ENABLE",
-          "겹침 없음 확인 후 자동 표시"
+          "PREVIEW",
+          "기존 소형 지도형 · 웰컴 미리보기"
         ],
         [
           "button",
-          "STOP",
-          "표시 중지 및 자동 실행 끄기"
+          "ENABLE",
+          "기존 소형 지도형만 자동 표시"
         ]
       ]
     },
@@ -94,6 +99,22 @@
     }
   ],
   "settings": [
+    {
+      "key": "face",
+      "label": "대형 원 안쪽",
+      "type": "choice",
+      "default": "thermal",
+      "options": [
+        [
+          "thermal",
+          "속도·RPM과 수온·유온"
+        ],
+        [
+          "original",
+          "순정 속도·주행정보 유지"
+        ]
+      ]
+    },
     {
       "key": "look",
       "label": "계기판 색상",
@@ -120,6 +141,6 @@
     }
   ],
   "config": {
-    "target": "map"
+    "target": "panel"
   }
 }

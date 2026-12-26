@@ -24,7 +24,9 @@ function frame(i) {
 }
 // Compute damage in sixteen independent tiles. Upload changed pixels only,
 // including the part of the filled arc the pointer vacated on deceleration.
-function patch(before,after,send) {
+function patch(before,after,send,width,height) {
+    const W=width||416,H=height||208,N=W*H*4,tw=W/4,th=H/4;
+    if(W%4 || H%4 || (before && before.length!==N))throw Error('Invalid grid');
     if(!after || after.length!==N)throw Error('Invalid frame');
     if(before===after)return;
     if(!before)return send(null,after);
@@ -32,11 +34,11 @@ function patch(before,after,send) {
     const rects=[];
     const a=new Uint32Array(before.buffer,before.byteOffset,N/4);
     const b=new Uint32Array(after.buffer,after.byteOffset,N/4);
-    for(let top=0;top<H;top+=52)for(let left=0;left<W;left+=104) {
-        let l=left+104,r=-1,t=top+52,bt=-1;
-        for(let y=top;y<top+52;y++) {
+    for(let top=0;top<H;top+=th)for(let left=0;left<W;left+=tw) {
+        let l=left+tw,r=-1,t=top+th,bt=-1;
+        for(let y=top;y<top+th;y++) {
             let i=y*W+left;
-            for(let x=left;x<left+104;x++,i++) {
+            for(let x=left;x<left+tw;x++,i++) {
                 if(a[i]===b[i])continue;
                 if(x<l)l=x;
                 if(x>r)r=x;

@@ -15,7 +15,7 @@ module.exports = function create(ctx, options) {
     const opts = options || {};
     const now = opts.now || (() => process.uptime()*1000);
     const get = key => ctx.settings.get(key);
-    const enabled = () => get('mapConfirmed21')===true;
+    const enabled = () => get('mapConfirmed22')===true;
     const gear = createGear();
     const sub = Object.create(null);
     const alive = k => !!sub[k] && sub[k].available===true && !sub[k].error;
@@ -44,7 +44,7 @@ module.exports = function create(ctx, options) {
         timer=null;
         ++seq;
         if (old && old.panel) old.panel.close();
-        if (old && !old.live) previewOK=s==='Preview complete';
+        if (old && !old.live && !old.side) previewOK=s==='Preview complete';
         if (s) status(s);
     }
     function fail(e) { warn(e); finish('Stopped - display unavailable'); }
@@ -143,14 +143,15 @@ module.exports = function create(ctx, options) {
             if (p && t-a.stable<350) return;
             ensureTelemetry();
             if (!detail) tel.reset();
-            status('Checking map slot');
-            a.panel=(opts.panel || makePanel)({
+            status(a.side?'Checking panel':'Checking map slot');
+            const createPanel=a.side?require('./sides'):(opts.panel||makePanel);
+            a.panel=createPanel({
                 mode:()=>session===a?mode(now()):'off',
                 now:now, live:a.live, intro:a.intro && p,
                 data:sample, get:get, status:status, warn:warn,
                 presented:()=>{
                     if (a.save && session===a && previewOK && park(now())) {
-                        ctx.settings.set('mapConfirmed21',true);
+                        ctx.settings.set('mapConfirmed22',true);
                         a.save=false;
                         stopped=false;
                     }
@@ -160,14 +161,15 @@ module.exports = function create(ctx, options) {
             a.panel.open();
         } catch(e) { fail(e); }
     }
-    function start(live, intro) {
+    function start(live, intro, side) {
+        if (side && (live || intro)) return;
         if (closed || session) return;
         if (power!==10) return status('Needs READY and P');
         const t=now(), g=gear.read(t);
         if ((g.stage && !g.park) || (fresh(t) && raw!==0)) return status('Needs confirmed P');
         wasLinked=linked();
         nextPoll=0;
-        session={panel:null,live:live,intro:intro,until:t+7500,stable:null,hold:null,startedParked:false};
+        session={panel:null,side:!!side,live:live,intro:intro,until:t+7500,stable:null,hold:null,startedParked:false};
         status('Checking P and speed');
         if (!opts.manualClock) timer=setInterval(tick,25);
         tick();
@@ -249,6 +251,10 @@ module.exports = function create(ctx, options) {
         setDetail:setDetail, readDetail:readDetail,
         leavePreview() { if (session && !session.live) finish('Preview ended'); },
         observe(fn) { reporter=fn;status(message); },
+        sides() {
+            if (session && session.live) return status('Disable live mode to preview');
+            if (!session) { previewOK=false; start(false,false,true); }
+        },
         preview() {
             if (session && session.live) return status('Disable live mode to preview');
             if (!session) { previewOK=false; start(false,true); }
@@ -265,7 +271,7 @@ module.exports = function create(ctx, options) {
         stop() {
             stopped=true;previewOK=false;
             finish('Disabled - original display');
-            ctx.settings.set('mapConfirmed21',false);
+            ctx.settings.set('mapConfirmed22',false);
         },
         tick:tick, shutdown:shutdown
     };

@@ -4,8 +4,11 @@ process.env.MGU_RENDERER='software';
 const mgu=require('./kit/mgu');
 const controller=require('./driver');
 const messages={
+    'Checking panel':'양쪽 계기판 영역 확인 중',
+    'Side preview':'좌우 대형 원형 · P단 미리보기 15초',
+    'Side complete':'대형 미리보기 완료 · 순정 표시 복귀',
     'Off - preview in P':'꺼짐 · P단에서 미리보기',
-    'Enabled - waiting for READY':'자동 표시 켜짐 · 주행 준비 대기',
+    'Enabled - waiting for READY':'지도형 자동 표시 · 주행 준비 대기',
     'Checking P and speed':'P단 및 정지 상태 확인 중',
     'Checking map slot':'순정 지도 사용 여부 확인 중',
     'Needs READY and P':'주행 준비 상태와 P단이 필요합니다',
@@ -13,7 +16,7 @@ const messages={
     'Requires P at start':'P단에서만 시작할 수 있습니다',
     'Enable only in READY and P':'주행 준비 상태와 P단이 필요합니다',
     'Enable only at rest':'정차한 상태에서만 설정할 수 있습니다',
-    'Finish preview in P first':'먼저 P단 미리보기를 끝까지 확인하세요',
+    'Finish preview in P first':'먼저 지도형 웰컴 미리보기를 완료하세요',
     'Preview complete':'미리보기 완료 · 가려진 표시가 없는지 확인하세요',
     'Preview ended':'미리보기 종료',
     'Midnight welcome':'웰컴 애니메이션',
@@ -29,18 +32,22 @@ const messages={
 };
 function translate(message) {
     if (Object.prototype.hasOwnProperty.call(messages,message)) return messages[message];
+    if (/vehicle interface|invalid speed|stale|signal lost|fresh speed|check gear/i.test(message)) return '차량 신호 미확인 · 표시 중지';
+    if (/panel/i.test(message)) return '계기판 영역 미확인 · 표시 중지';
     if (/map|renderer|display|slot/i.test(message)) return '계기판 공간 미확인 · 중앙 화면 사용 가능';
     return message;
 }
 mgu.run({
     background(bg) {
-        // Legacy panel enablement cannot activate the new map view.
+        // An update never reuses a previous automatic display choice.
         if (bg.settings.get('twinV2')===true) bg.settings.set('twinV2',false);
-        return bg.settings.get('mapConfirmed21')===true ? controller(bg) : null;
+        if (bg.settings.get('mapConfirmed21')===true) bg.settings.set('mapConfirmed21',false);
+        return bg.settings.get('mapConfirmed22')===true ? controller(bg) : null;
     },
     start(ctx) {
         const d=ctx.background || controller(ctx);
         d.observe(msg=>Promise.resolve(ctx.ui.text('STATUS',translate(msg))).catch(()=>{}));
+        ctx.ui.onClick('SIDES',d.sides);
         ctx.ui.onClick('PREVIEW',d.preview);
         ctx.ui.onClick('ENABLE',d.enable);
         ctx.ui.onClick('STOP',d.stop);
