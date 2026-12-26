@@ -75,18 +75,21 @@ module.exports=function create(env){
             verified=now;
             verifyAt=null;
             if(start!==null)return;
-            if(now>=deadline||cr.blocked)return end('Panel timeout');
+            if(now>=deadline)return end('Panel timeout');
+            if(cr.blocked){verified=-Infinity;return;}
             update();
-            if(done||!parked())return end('Preview ended');
-            pulse(now);
-            start=now;
+            const checked=env.now();
+            if(done||!parked()||checked<now||checked>=deadline||checked-now>=300)return end('Preview ended');
+            if(cr.blocked){verified=-Infinity;return;}
+            pulse(checked);
+            start=checked;
             for(const l of layers)cr.uniform(l.ref,'u_show',[1]);
             env.status('Side preview');
         }));
     }
     function begin(){
         if(!parked()||env.now()>=deadline)return end('Requires P at start');
-        draw=faces.create(env.get('face')!=='original');
+        draw=faces.create();
         if(!parked())return end('Preview ended');
         for(const l of layers){
             const b=l.box;
@@ -110,15 +113,18 @@ module.exports=function create(env){
         if(verifyAt!==null && t-verifyAt>=450)return end('Panel timeout');
         if(cr.blocked){
             if(blocked===null)blocked=t;
-            if(t-blocked>300)return end('Panel slow');
+            if(t-blocked>(start===null?1200:300))return end('Panel slow');
             return;
         }
         blocked=null;
         if(!both())return;
-        if(t-verified>=1000)verify();
+        if(t-verified>=350)verify();
         if(done || start===null)return;
-        if(t-sent>=72)update();
-        pulse(t);
+        if(t-sent>=90)update();
+        if(done||!parked())return end('Preview ended');
+        const after=env.now();
+        if(after<t||after-t>=300||after-start>=15000)return end('Preview ended');
+        if(!cr.blocked)pulse(after);
     }
     cr.on('ready',()=>safe(()=>{
         if(connected)return end('Panel reconnected');

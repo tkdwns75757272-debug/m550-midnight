@@ -15,7 +15,7 @@ module.exports = function create(ctx, options) {
     const opts = options || {};
     const now = opts.now || (() => process.uptime()*1000);
     const get = key => ctx.settings.get(key);
-    const enabled = () => get('mapConfirmed22')===true;
+    const enabled = () => get('mapConfirmed23')===true;
     const gear = createGear();
     const sub = Object.create(null);
     const alive = k => !!sub[k] && sub[k].available===true && !sub[k].error;
@@ -151,7 +151,7 @@ module.exports = function create(ctx, options) {
                 data:sample, get:get, status:status, warn:warn,
                 presented:()=>{
                     if (a.save && session===a && previewOK && park(now())) {
-                        ctx.settings.set('mapConfirmed22',true);
+                        ctx.settings.set('mapConfirmed23',true);
                         a.save=false;
                         stopped=false;
                     }
@@ -271,7 +271,7 @@ module.exports = function create(ctx, options) {
         stop() {
             stopped=true;previewOK=false;
             finish('Disabled - original display');
-            ctx.settings.set('mapConfirmed22',false);
+            ctx.settings.set('mapConfirmed23',false);
         },
         tick:tick, shutdown:shutdown
     };

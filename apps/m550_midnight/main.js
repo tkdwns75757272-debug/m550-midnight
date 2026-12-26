@@ -5,8 +5,8 @@ const mgu=require('./kit/mgu');
 const controller=require('./driver');
 const messages={
     'Checking panel':'양쪽 계기판 영역 확인 중',
-    'Side preview':'좌우 대형 원형 · P단 미리보기 15초',
-    'Side complete':'대형 미리보기 완료 · 순정 표시 복귀',
+    'Side preview':'통합 계기판 · P단 미리보기 15초',
+    'Side complete':'통합 미리보기 완료 · 순정 표시 복귀',
     'Off - preview in P':'꺼짐 · P단에서 미리보기',
     'Enabled - waiting for READY':'지도형 자동 표시 · 주행 준비 대기',
     'Checking P and speed':'P단 및 정지 상태 확인 중',
@@ -42,7 +42,8 @@ mgu.run({
         // An update never reuses a previous automatic display choice.
         if (bg.settings.get('twinV2')===true) bg.settings.set('twinV2',false);
         if (bg.settings.get('mapConfirmed21')===true) bg.settings.set('mapConfirmed21',false);
-        return bg.settings.get('mapConfirmed22')===true ? controller(bg) : null;
+        if (bg.settings.get('mapConfirmed22')===true) bg.settings.set('mapConfirmed22',false);
+        return bg.settings.get('mapConfirmed23')===true ? controller(bg) : null;
     },
     start(ctx) {
         const d=ctx.background || controller(ctx);

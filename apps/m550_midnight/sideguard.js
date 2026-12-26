@@ -1,14 +1,95 @@
 'use strict';
 
+// Listen only. No map, HUD, guide, host or cut-out requests. The physical
+// slot table and events are complementary: a lock need not name a warning.
+// IDs: cluster-render src/slots.cpp is_guidance, cluster-render.conf
+// guide_slots / hud_yield_slots, and test/slots_test.cpp hud_auto.
+const notice = /locked|warning|door[ _-]?open|pop[ _-]?up|check[ _-]?control|seat[ _-]?belt|guidance|assisted[ _-]?driving|alert/i;
+const interrupts = new Set([0x103,0x105,0x111,0x321,0x322,0x371,0x372]);
+const watched = new Set([0x100,0x101,0x103,0x104,0x105,0x111,0x201,0x202,
+    0x321,0x322,0x323,0x371,0x372,0x373]);
+const messages = new Set([
+    0x01000200,0x01000201,0x01000210,0x01000211,  // HUD route information
+    0x01000300,0x01000301,0x01000310,0x01000311,0x01000312,0x01000313,0x01000314,
+    0x01000360,0x01000251,0x01000351,0x01000600 // assistance, lists and pop-ups
+]);
+function makeMonitor() {
+    const knownSlots = new Set(), knownTargets = new Set();
+    function unsafeTarget(name, state, holder) {
+        if (name === 'guide' || name === 'guide_auto')
+            return state !== 'idle' && state !== 'unavailable';
+        if (name !== 'map' && name !== 'hud') return false;
+        if (state === 'unavailable') return name === 'map' || knownTargets.has(name);
+        if (name === 'map' && (state === 'shown' || holder === 'foreign')) return true;
+        if (!/^(idle|acquiring|shown|lingering|waiting|parked|loading|loaded)$/.test(state)) return true;
+        knownTargets.add(name);
+        return false;
+    }
+    function hazard(rows) {
+        const current = new Set();
+        let full = false;
+        for (const raw of rows) {
+            const line = raw.trim();
+            if (/^upload: cap /.test(line)) full = true;
+            if (/^target /.test(line)) {
+                if (notice.test(line)) return true;
+                const t = /^target (map|hud|guide|guide_auto): /.exec(line);
+                if (!t) continue;
+                full = true;
+                const fields = / [0-9]+x[0-9]+: ([a-z]+)\b(?: \(([a-z]+)\))?/.exec(line);
+                if (!fields || unsafeTarget(t[1], fields[1], fields[2])) return true;
+                continue;
+            }
+            if (!/^slot 0x/i.test(line)) continue;
+            const header = /^slot (0x[0-9a-f]+) status ([012]): (.+)$/.exec(line);
+            if (!header) return true;
+            const id = Number(header[1]), state = Number(header[2]);
+            if (id === 0x203) continue; // checked more strictly by checkStatus
+            if (watched.has(id)) {
+                full = true;
+                if (current.has(id)) return true;
+                current.add(id);
+                // Different cars initially leave one guide and one HUD bank
+                // disabled. A *transition* to disabled is a possible lock.
+                if (!state && (id === 0x100 || knownSlots.has(id))) return true;
+                if (state) knownSlots.add(id);
+                if (state === 2 && interrupts.has(id)) return true;
+            }
+            let ordinaryMap = false;
+            for (const entry of header[3].split(', ')) {
+                const row = /^(0x[0-9a-f]+) class [0-9]+ map ([0-3])$/.exec(entry);
+                if (!row) return true;
+                const content = Number(row[1]), mapping = Number(row[2]);
+                if (mapping === 0) continue;
+                // Plain BMW background map is permitted, never displaced.
+                // The same scene number elsewhere is not that exception.
+                if (id === 0x100 && content === 0x01000300 && mapping <= 2 &&
+                    state === 2 && !ordinaryMap) {
+                    ordinaryMap = true;
+                    continue;
+                }
+                if (id === 0x100 || interrupts.has(id) || messages.has(content)) return true;
+            }
+            if (id === 0x100 && state === 2 && !ordinaryMap) return true;
+        }
+        // Panel-only reports give no other slot evidence. Once a full table
+        // has reported a live slot, its disappearance from one is unsafe.
+        if (full) for (const id of knownSlots) if (!current.has(id)) return true;
+        return false;
+    }
+    return {hazard:hazard, unsafeTarget:unsafeTarget};
+}
+
 // Read-only checks, using cluster-render server.cpp::format_status and
 // slots.cpp::rows_text. Idle alone is not enough: the physical panel slot
 // may be occupied by the stock HMI even when no renderer client wants it.
-function checkStatus(text, active) {
+function checkStatus(text, active, monitor) {
     const unknown = 'Panel status unavailable';
     if (typeof text !== 'string' || !text || text.length > 262144) return unknown;
     let target = false, slot = false;
     const layers = new Set();
     const rows = text.split(/\r?\n/);
+    if (monitor.hazard(rows)) return 'Cluster warning or lock';
     for (let i = 0; i < rows.length; ++i) {
         const line = rows[i].trim();
         if (/^target\s+panel\b/i.test(line)) {
@@ -46,8 +127,6 @@ function checkStatus(text, active) {
             const layer = /^layer ([0-9]+) effect of m550_midnight on panel, (?:ambient|content) z -?[0-9]+(?:, guide_hold 0)?: shown$/.exec(line);
             if (!layer || layers.has(layer[1])) return 'Unexpected panel layer';
             layers.add(layer[1]);
-        } else if (/^target /.test(line) && /locked|warning|door[ _-]?open/i.test(line)) {
-            return 'Cluster warning or lock';
         }
     }
     return target && slot && (!active || layers.size === 2) ? '' : unknown;
@@ -56,6 +135,7 @@ function checkStatus(text, active) {
 // Caller supplies connection and expiry timers, enforces P and fresh zero
 // speed, and owns both layer refs. Never activate either on preflight alone.
 module.exports = function preflight(cr, onFree, abort) {
+    const monitor = makeMonitor();
     let closed = false, started = false, acquiring = false, shown = false;
     let pending = null;
     function cleanup() {
@@ -73,7 +153,7 @@ module.exports = function preflight(cr, onFree, abort) {
     }
     function status(text) {
         if (closed || (started && !pending)) return;
-        const issue = checkStatus(text, started);
+        const issue = checkStatus(text, started, monitor);
         if (issue) return stop(issue);
         const callback = started ? pending : onFree;
         pending = null;
@@ -99,7 +179,7 @@ module.exports = function preflight(cr, onFree, abort) {
     }
     function target(name, state, holder, reason, guideOff, disabled) {
         if (closed) return;
-        if (guideOff || disabled || /locked|warning|door[ _-]?open/i.test(reason || ''))
+        if (guideOff || disabled || notice.test(reason || '') || monitor.unsafeTarget(name, state, holder))
             return stop('Cluster warning or lock');
         if (name !== 'panel') return;
         if (reason) return stop('Panel unavailable');

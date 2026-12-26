@@ -35,7 +35,7 @@ module.exports = function telemetry(bg, now, duringShow) {
     const data = Object.create(null);
     let epoch = 0;
     const providers = [];
-    let peak = null;
+    let peak = null, tyreProvider = null;
     function clear(source) {
         source.keys.forEach(k => { delete data[k]; });
         if (source.keys.indexOf('boost') >= 0) peak = null;
@@ -56,6 +56,7 @@ module.exports = function telemetry(bg, now, duringShow) {
         const source = {keys: keys, sub: null, next: 0};
         const versions = Object.create(null);
         providers.push(source);
+        if (keys[0]==='pressure') tyreProvider=source;
         const handlers = {};
         const fail = function () { clear(source); };
         Object.keys(fields).forEach(function (field) {
@@ -63,7 +64,9 @@ module.exports = function telemetry(bg, now, duringShow) {
             handlers[field] = function (v) {
                 versions[field]++;
                 try {
-                    if (duringShow && !duringShow()) return;
+                    // Exterior temperature only sends change events. Retain a valid recent
+                    // reading across short previews, still subject to its original expiry.
+                    if (duringShow && !duringShow() && keys[0] !== 'ambient') return;
                     const t = now();
                     if (!Number.isFinite(t) || (source.sub && !active(source))) { clear(source); return; }
                     const put = function (k, value, ttl) {
@@ -132,6 +135,9 @@ module.exports = function telemetry(bg, now, duringShow) {
         statusNewCurrentUnitsStatusExt(v, put, t) {
             const pu = unit(v.unitOfMeasurementAirPressure, ['BAR', 'KPA', 'PSI']);
             const tu = unit(v.unitOfMeasurementTemperature, ['C', 'F']);
+            // The first TPMS notification may precede the unit report. Retry
+            // the existing read immediately on units becoming available.
+            if (tyreProvider && (pu !== get('pu', t) || tu !== get('tu', t))) tyreProvider.next=0;
             if (pu !== get('pu', t)) delete data.pressure;
             if (tu !== get('tu', t)) delete data.rubber;
             put('pu', pu, 75000);
@@ -178,7 +184,7 @@ module.exports = function telemetry(bg, now, duringShow) {
         reset: function () {
             epoch++;
             peak = null;
-            if (duringShow) providers.forEach(function (s) { clear(s); s.next = 0; });
+            if (duringShow) providers.forEach(function (s) { if (s.keys[0]!=='ambient') clear(s); s.next = 0; });
         }
     };
 };

@@ -1,4 +1,4 @@
-M550i Midnight 2.2.0
+M550i Midnight 2.3.0
 Independent G30 personal project. Unofficial and not affiliated with BMW, Bimmer Lab or the MGU Store maintainers. No BMW SDK is distributed here.
 
 This source repository includes selected unmodified MGU kit, builder and renderer-client source files from https://github.com/bimmer-lab/apps at bfecc14c23053159a461fe39f8977fa9686d66bf. Signal names, formats and scaling in the application follow the MIT-licensed project and its MGU kit. No existing app is replaced.

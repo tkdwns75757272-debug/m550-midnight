@@ -199,4 +199,106 @@ for (const reply of [
     assert.strictEqual(visible,0);cr.emit('status',mine);assert.strictEqual(visible,1);
     release();
 }
+// Monitoring is per connection and read-only. Ordinary stock map, alternate
+// disabled slots and zero mappings do not signal an active route.
+const baseMap='slot 0x100 status 2: 0x1000300 class 0 map 1';
+const baseHud='slot 0x323 status 2: 0x1000400 class 0 map 1';
+const row=(slot, state, content, map)=>'slot 0x'+slot+' status '+state+': 0x'+(content||'0')+' class 0 map '+(map||0);
+const add=(st,line)=>st+line+'\n';
+const visibleCases=[
+    ['103',0],['105',1],['111',1],['321',1],['322',1],['371',0],['372',0],['373',0]
+].map(v=>row(v[0],v[1])).join('\n');
+function checked(s,reply,allowed) {
+    let visible=0;
+    s.release.verify(()=>visible++);
+    s.event('status',reply);
+    assert.strictEqual(visible,allowed?1:0);
+    s.check(1,allowed?0:1,allowed);
+}
+function begin(extra) {
+    const s=start();
+    s.event('status',extra||free);
+    s.event('target','panel','shown','us','');
+    s.check(1,0,true);
+    return s;
+}
+for (const text of [
+    add(granted,visibleCases), add(granted,visibleCases.replace('0x103 status 0','0x103 status 1').replace('0x105 status 1','0x105 status 0')),
+    add(granted,row('103',1,'1000310',0)), add(granted,row('111',1,'1000360',0)),
+    granted.replace(baseMap,baseMap+', 0x10004f0 class 0 map 0'),
+    granted.replace(baseMap,row('100',2,'01000300',2)),
+    granted.replace(baseMap,row('100',1,'1000300',0)),
+    granted.replace(baseMap,row('100',1)), add(granted,row('105',0)), add(granted,row('220',0)),
+    add(granted,'target guide_auto: slot 0x0 scene 0x10004f1 16x16: idle'),
+    granted.replace('1088x480: idle','1088x480: parked (stock) parked behind stock')
+]) {
+    const s=begin();
+    checked(s,text,true);
+    checked(s,text,true);
+    s.release();s.check(1,0,false);
+}
+for(const slot of ['103','105','111','321','322','371','372']) {
+    for(const flag of [1,2,3]) {
+        const occupied=row(slot,2,'abcdef',flag);
+        let s=start();
+        s.event('status',add(free,occupied)); s.check(0,1,false);
+        s=begin(); checked(s,add(granted,occupied),false);
+    }
+    const s=begin();
+    checked(s,add(granted,row(slot,2)),false);
+}
+for(const content of ['01000200','1000201','1000210','1000211','1000300','1000301','1000310',
+    '1000311','1000312','1000313','1000314','1000360','1000251','1000351','1000600']){
+    const s=begin();
+    checked(s,add(granted,row('202',1,content,0)),true);
+    checked(s,add(granted,row('202',2,content,1)),false);
+}
+for(const bad of [
+    row('100',0), row('100',2), row('100',2,'1000300',3), row('100',2,'1000301',1),
+    row('100',2,'10004f0',1), row('100',2,'1000300',1)+', 0x1000310 class 0 map 3',
+    row('100',2,'1000300',1)+', 0x1000300 class 0 map 1',
+    row('100',1,'1000300',1),row('100',3),'slot 0x100 not reported','slot 0x100 status 1: unknown',
+    row('100',1)+'\n'+row('100',0)
+]){
+    const s=start();s.event('status',free.replace(baseMap,bad));s.check(0,1,false);
+}
+for (const slot of ['101','103','104','105','111','201','202','321','322','371','372','373']) {
+    const s=begin(add(free,row(slot,0)));
+    checked(s,add(granted,row(slot,1)),true);
+    checked(s,add(granted,row(slot,0)),false);
+}
+for(const bad of [
+    granted.replace(baseMap,''),granted.replace(baseHud,''),
+    granted.replace(baseMap,row('100',0)),granted.replace(baseHud,row('323',0)),
+    granted.replace('1088x480: idle','1088x480: unavailable'),
+    granted.replace('1088x480: idle','1088x480: shown (us)'),
+    granted.replace('800x480: shown (us); rendered','800x480: unavailable'),
+    add(granted,'target guide_auto: slot 0x105 scene 0x10004f1 16x16: shown (us)'),
+    add(granted,'target guide: slot 0x103 scene 0x10004f1 16x16: acquiring'),
+    add(granted,'target foo: slot 0x101 scene 0x123 100x100: waiting a stock pop-up shows in its place')
+]){
+    const s=begin();checked(s,granted,true);checked(s,bad,false);
+}
+for(const event of [
+    ['hud','waiting','stock','a stock pop-up shows in its place'],
+    ['map','unavailable','none',''],['map','shown','us',''],
+    ['hud','unavailable','none',''],['map','parked','foreign',''],
+    ['hud','waiting','stock','Check Control'],['map','waiting','stock','seatbelt'],
+    ['hud','waiting','stock','guidance'],['map','waiting','stock','Assisted driving'],
+    ['guide_auto','shown','us',''],['guide','waiting','stock',''],['hud','unexpected','none','']
+]){
+    const s=begin();checked(s,granted,true);
+    s.event.apply(null,['target'].concat(event));s.check(1,1,false);
+}
+{
+    const s=start();
+    s.event('target','hud','unavailable','none','');
+    s.event('target','guide_auto','idle','none','');
+    s.event('target','map','waiting','stock','parked behind stock');
+    s.event('status',free);s.check(1,0,true);
+    s.event('target','panel','shown','us','');
+    checked(s,granted,true);
+    assert.strictEqual(s.requests,2);
+    s.release();s.check(1,0,false);
+}
 console.log(cases+' synthetic stationary panel preflight cases passed.');

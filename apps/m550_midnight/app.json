@@ -1,10 +1,10 @@
 {
   "id": "m550_midnight",
   "title": "M550i Midnight",
-  "description": "G30 large twin dials for a stationary 15-second fit check, plus native iDrive instruments and an optional compact map theme. Check stock indicators in Park.",
+  "description": "G30 integrated dial preview in Park with live tyre, temperature, fuel, mode and boost data. Check stock indications. The legacy compact view is separate.",
   "vendor": "custom",
   "loggingId": "M55N",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "autostart": true,
   "shared": [
     "cluster_render_client.js"
@@ -67,7 +67,7 @@
         [
           "button",
           "SIDES",
-          "좌우 대형 원형 · P단 미리보기"
+          "통합 계기판 · P단 미리보기"
         ],
         [
           "button",
@@ -99,22 +99,6 @@
     }
   ],
   "settings": [
-    {
-      "key": "face",
-      "label": "대형 원 안쪽",
-      "type": "choice",
-      "default": "thermal",
-      "options": [
-        [
-          "thermal",
-          "속도·RPM과 수온·유온"
-        ],
-        [
-          "original",
-          "순정 속도·주행정보 유지"
-        ]
-      ]
-    },
     {
       "key": "look",
       "label": "계기판 색상",
