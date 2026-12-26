@@ -15,13 +15,23 @@ mgu.run({
     },
     start(ctx) {
         const d=ctx.background || controller(ctx);
-        d.observe(msg=>Promise.resolve(ctx.ui.text('STATUS',translate(msg))).catch(()=>{}));
+        // Use the same preloaded Unicode bundle as the menu labels. Some
+        // head units won't refresh a StringId after changing its contents.
+        const field=ctx.ui.comp('STATUS');
+        let revision=0;
+        d.observe(msg=>{
+            const id=++revision, row=translate.lookup(msg);
+            const fallback=()=>id===revision ? ctx.ui.text('STATUS',translate(msg)) : null;
+            const show=()=>row && field && typeof field.setValue==='function'
+                ? field.setValue(0,'Text',row.id,'StringId') : fallback();
+            Promise.resolve().then(show).catch(fallback).catch(()=>ctx.log.warn('Midnight: status unavailable'));
+        });
         ctx.ui.onClick('SIDES',d.enableIntegrated);
         ctx.ui.onClick('PREVIEW',d.preview);
         ctx.ui.onClick('ENABLE',d.enable);
         ctx.ui.onClick('STOP',d.stop);
         ctx.ui.onFocus((n,on)=>{if(n==='MAIN'&&!on)d.leavePreview();});
-        ctx.ui.onVisible((n,on)=>{if(n==='MAIN'&&!on)d.leavePreview();});
+        ctx.ui.onVisible((n,on)=>{if(n==='MAIN'){if(on)d.report();else d.leavePreview();}});
         require('./center').setup(ctx,d);
     }
 });

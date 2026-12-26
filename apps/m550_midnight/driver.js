@@ -42,11 +42,44 @@ module.exports = function create(ctx, options) {
         if((master.seen()&&m!=='clear')||(menu.seen()&&k!=='clear'))return 'unknown';
         return m==='clear'||k==='clear'?'clear':'unknown';
     }
+    function alertReason(t) {
+        if (alertState(t)==='warning') return 'Cluster warning or lock';
+        if (master.seen() && master.status(t)!=='clear') return 'Missing master confirmation';
+        if (menu.seen() && menu.status(t)!=='clear') return 'Missing menu confirmation';
+        return 'Check Control unavailable';
+    }
     function fresh(t) {
         return raw!==null && t>=stamp && t-stamp<MAX_AGE;
     }
     function park(t) {
         return power===10 && linked() && fresh(t) && raw===0 && gear.read(t).park;
+    }
+    function startReason(t,requireGear) {
+        if (power==null) return 'No readiness signal';
+        if (power!==10) return 'Enable only in READY and P';
+        const g=gear.read(t);
+        if (requireGear && !g.stage) return 'No selector signal';
+        if (g.stage && !g.park) return 'Needs confirmed P';
+        if (fresh(t) && raw!==0) return 'Enable only at rest';
+        return null;
+    }
+    function waitingReason(t,side) {
+        const reason=startReason(t,true);
+        if (reason) return reason;
+        if (!linked()) return 'Missing vehicle interface';
+        if (!fresh(t)) return 'No current speed';
+        if (side && alertState(t)!=='clear') return alertReason(t);
+        return 'No READY, P or fresh speed';
+    }
+    function repeatStatus() {
+        // Report the current phase without restarting an acquired layer.
+        if (!session) return status(message);
+        if (!session.panel) {
+            const t=now();
+            return status(!park(t) || (session.side && alertState(t)!=='clear')
+                ? waitingReason(t,session.side) : 'Checking P and speed');
+        }
+        return status(session.phase || message);
     }
     function clearSpeed() { stamp=-Infinity; raw=null; ++seq; nextPoll=0; }
     function finish(s) {
@@ -111,7 +144,7 @@ module.exports = function create(ctx, options) {
             if (!park(t)) a.stable=null;
             return;
         }
-        if(a.side && alertState(t)!=='clear')return finish(alertState(t)==='warning'?'Cluster warning or lock':'Check Control unavailable');
+        if(a.side && alertState(t)!=='clear')return finish(alertReason(t));
         const m=mode(t);
         if (m==='off') return finish('Stopped - stale or missing signal');
         if (!a.live && m!=='park') return finish('Preview ended');
@@ -152,24 +185,26 @@ module.exports = function create(ctx, options) {
                 a.panel.tick();
                 return;
             }
-            if (t>=a.until) return finish(a.side && alertState(t)!=='clear'?'Check Control unavailable':'No READY, P or fresh speed');
+            if (t>=a.until) return finish(waitingReason(t,a.side));
             const p=park(t);
             if (!p) { if (a.startedParked) finish('Requires P at start'); return; }
             if(a.side && alertState(t)!=='clear'){
                 a.stable=null;
-                if(!a.waiting){status('Checking alerts');a.waiting=true;}
+                const pending=alertState(t)==='warning'?'Cluster warning or lock':'Checking alerts';
+                if(a.waiting!==pending){status(pending);a.waiting=pending;}
                 return;
             }
             if (p && a.stable===null) { a.stable=t; a.startedParked=true; }
             if (p && t-a.stable<350) return;
             ensureTelemetry();
             if (!detail) tel.reset();
-            status(a.side?'Checking panel':'Checking map slot');
+            const phase=s=>{if(session===a){a.phase=s;status(s);}};
+            phase(a.side?'Checking renderer':'Checking map slot');
             const createPanel=a.side?require('./sides'):(opts.panel||makePanel);
             a.panel=createPanel({
                 mode:()=>session===a?mode(now()):'off',
                 now:now, live:a.live, intro:a.intro && p,
-                data:sample, get:get, status:status, warn:warn,
+                data:sample, get:get, status:phase, warn:warn,
                 presented:()=>{
                     if (a.save && session===a && (a.side||previewOK) && park(now())) {
                         ctx.settings.set('mapConfirmed24',!a.side);
@@ -185,7 +220,7 @@ module.exports = function create(ctx, options) {
     }
     function start(live, intro, side, save) {
         if (closed || session) return;
-        if (power!==10) return status('Needs READY and P');
+        if (power!==10) return status(power==null?'No readiness signal':'Needs READY and P');
         const t=now(), g=gear.read(t);
         if ((g.stage && !g.park) || (fresh(t) && raw!==0)) return status('Needs confirmed P');
         wasLinked=linked();
@@ -195,8 +230,22 @@ module.exports = function create(ctx, options) {
         if (!opts.manualClock) timer=setInterval(tick,25);
         tick();
     }
-    function powerEvent(v) {
-        const n=conditionOf(v && v.statusConditionVehicle), old=power;
+    // Some ID7 providers publish only the second copy. A missing or
+    // never-valid copy cannot grant READY. Conflicting valid copies fail
+    // closed; losing a previously valid source invalidates its last value.
+    const copies=Object.create(null);
+    function powerEvent(field,v) {
+        const next=conditionOf(v && v.statusConditionVehicle);
+        if (next===undefined && !(field in copies)) return;
+        copies[field]=next;
+        const values=Object.keys(copies).map(k=>copies[k]);
+        // During 8 -> 10 one sender may arrive a tick earlier. Keep the
+        // non-READY state until all participating sources agree on 10.
+        const n=values.indexOf(undefined)>=0 ? undefined :
+            (next!==10 ? next : (values.find(x=>x!==10) || 10));
+        updatePower(n,power);
+    }
+    function updatePower(n,old) {
         power=n;
         if (n!==10) {
             previewOK=false;
@@ -237,11 +286,16 @@ module.exports = function create(ctx, options) {
     let rangeCallback=null;
     const kombi=watch(control.KOMBI,{statusMenuCCMessage:menu.receive,
         statusRangeTankStatus:v=>{if(rangeCallback)rangeCallback(v);}},true);
-    watch(STATE,{VehicleCondition:powerEvent});
+    watch(STATE,{
+        VehicleCondition:v=>powerEvent('primary',v),
+        vehicleConditionNoCrc:v=>powerEvent('secondary',v)
+    });
     watch(PROGRAM,{dataDisplayGearbox:v=>gear.program(v,now())});
     ctx.settings.onChange(function (key) {
         if (closed || key!=='look') return;
-        status(session && !park(now())?'Colour saved for next start':'Colour saved');
+        if (session || (message!=='Off - preview in P' && message!=='Disabled - original display' &&
+            message!=='Colour saved' && message!=='Enabled - waiting for READY')) return;
+        status('Colour saved');
     });
     function ensureTelemetry() {
         if (!tel) tel=makeTelemetry(ctx,now,()=>detail||!!(session && session.panel),handlers=>{
@@ -280,22 +334,26 @@ module.exports = function create(ctx, options) {
         setDetail:setDetail, readDetail:readDetail,
         leavePreview() { if (session && !session.live) finish('Preview ended'); },
         observe(fn) { reporter=fn;status(message); },
+        report() { if (!closed) status(message); },
         enableIntegrated() {
-            if (closed || session && session.side) return;
-            if (power!==10 || !gear.read(now()).park) return status('Enable only in READY and P');
-            if (fresh(now()) && raw!==0) return status('Enable only at rest');
+            if (closed) return;
+            if (session && session.side) return repeatStatus();
+            const reason=startReason(now(),true);
+            if (reason) return status(reason);
             if (session) finish();
             previewOK=false;
             start(true,true,true,true);
         },
         preview() {
             if (session && session.live) return status('Disable live mode to preview');
-            if (!session) { previewOK=false; start(false,true); }
+            if (session) return repeatStatus();
+            previewOK=false; start(false,true);
         },
         enable() {
-            if (closed || (session && session.live)) return;
-            if (power!==10 || !gear.read(now()).park) return status('Enable only in READY and P');
-            if (fresh(now()) && raw!==0) return status('Enable only at rest');
+            if (closed) return;
+            if (session && session.live) return repeatStatus();
+            const reason=startReason(now(),true);
+            if (reason) return status(reason);
             if (session || !previewOK) return status('Finish preview in P first');
             if (!park(now())) return status('Needs confirmed P');
             start(true,false,false,true);

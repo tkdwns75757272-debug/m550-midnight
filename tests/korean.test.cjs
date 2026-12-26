@@ -10,6 +10,13 @@ function korean(s){
     assert(/[가-힣]/.test(s)&&!/[?\uFFFD]/.test(s),s);
 }
 korean(menu.title);
+assert.equal(spec.signals['de.bmw.infrastructure.VehicleCondition'].vehicleConditionNoCrc,'s');
+for(const row of ko.resources){
+    assert.strictEqual(spec.strings.ko_KR[row.id],ko(row.key));
+    assert.strictEqual(ko.lookup(row.key),row);
+    korean(row.value);
+}
+assert.equal(new Set(ko.resources.map(row=>row.id)).size,ko.resources.length);
 menu.items.forEach(a=>korean(a[2]));
 const look=spec.settings.find(s=>s.key==='look');
 assert.deepEqual(look.options.map(a=>a[0]),['auto','backdrop','comfort','night']);

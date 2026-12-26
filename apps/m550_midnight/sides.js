@@ -178,7 +178,7 @@ module.exports=function create(env){
         const t=env.now(),mode=env.mode();
         if(mode==='off'||t<last||t-last>470)return end('Panel signal lost');
         last=t;
-        if(start===null && (mode!=='park'||t>=deadline))return end('Panel timeout');
+        if(start===null && (mode!=='park'||t>=deadline))return end(connected?'Panel timeout':'Renderer not responding');
         if(verifyAt!==null && t-verifyAt>=450)return end('Panel timeout');
         if(mode!=='park')interrupt(mode==='yield');
         if(done)return;
@@ -224,6 +224,7 @@ module.exports=function create(env){
     cr.on('ready',()=>safe(()=>{
         if(connected)return end('Panel reconnected');
         connected=true;
+        env.status('Checking panel');
         release=guard(cr,()=>safe(begin),end);
         if(done)release();
     }));
@@ -244,7 +245,9 @@ module.exports=function create(env){
             if(start===null)verify();
         }else if(start!==null||l.shown||(state!=='waiting'&&state!=='stalled'))end('Panel layer released');
     }));
-    for(const ev of ['refused','disconnected','error'])cr.on(ev,()=>end('Panel unavailable'));
+    cr.on('refused',()=>end('Renderer refused layer'));
+    cr.on('disconnected',()=>end('Display disconnected'));
+    cr.on('error',()=>end('Panel unavailable'));
     return {open:()=>safe(()=>{if(parked())cr.connect();else end('Panel signal lost');}),
         tick:()=>safe(tick),close:close,interrupt:hide=>safe(()=>interrupt(hide))};
 };

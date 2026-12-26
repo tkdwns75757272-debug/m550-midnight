@@ -48,7 +48,7 @@ class Renderer extends EE {
   later(fn) {
     this.s.queue.push(()=>{ if (!this.closed) fn() })
   }
-  connect() { this.later(()=>{ this.emit('budget',7000); this.emit('ready') }) }
+  connect() { if(this.s.noRenderer)return;this.later(()=>{ this.emit('budget',7000); this.emit('ready') }) }
   status() {
     const installed=this.shown.size===2
     const reply=()=>{
@@ -183,7 +183,7 @@ async function init(opts={}) {
   s.train=(gear,n=1)=>s.handlers.DataPowerTrain2({statusGearSelectionDrive:gear==='D'?'_'+n:gear})
   s.gear=(g,n=1)=>{s.box(g,n);s.train(g,n)}
   s.speed=v=>s.handlers.statusCarSpeed2({speedVehicleCentreOfGravity:Math.round(v*64)})
-  s.power=v=>s.handlers.VehicleCondition({statusConditionVehicle:v})
+  s.power=v=>s.handlers[opts.alternate?'vehicleConditionNoCrc':'VehicleCondition']({statusConditionVehicle:v})
   s.clearWarnings=()=>{
     if (s.subs.basicList && s.subs.basicList.available && !s.noCC)
       s.handlers.basicList([])
@@ -213,6 +213,7 @@ async function init(opts={}) {
     for (const cr of s.clients) assert(cr.closed && !cr.refs.size,'Renderer refs leaked')
     assert.deepEqual(s.errors,[])
   }
+  if(opts.noPower) return s
   if(opts.late){s.gear('P');s.speed(0);s.clearWarnings();s.power(10)}else s.boot()
   return s
 }
@@ -237,7 +238,31 @@ async function moving() {
   return s
 }
 async function test() {
-  let s=await init({late:true,auto:true})
+  let s=await init({noPower:true})
+  s.d.enableIntegrated()
+  assert.equal(s.events.at(-1)[1],'No readiness signal')
+  s.power(10);s.d.enableIntegrated()
+  assert.equal(s.events.at(-1)[1],'No selector signal')
+  s.gear('P');s.clearWarnings();s.d.enableIntegrated();await s.run(21000,null)
+  assert.equal(s.events.at(-1)[1],'No current speed')
+  assert.equal(s.clients.length,0);s.end()
+  s=await init({alternate:true})
+  s.handlers.VehicleCondition({statusConditionVehicle:15})
+  s.d.enableIntegrated();await s.run(1050)
+  assert(s.visible() && s.settings.twin24,'Secondary READY, primary never sent a valid sample')
+  const n=s.events.length, player=s.cr
+  s.d.enableIntegrated()
+  assert(s.events.length>n && player===s.cr && s.clients.length===1,'Re-tap reports phase, no second session')
+  s.handlers.VehicleCondition({statusConditionVehicle:7})
+  assert(!s.visible(),'A conflicting primary power report immediately hides both layers')
+  s.end()
+  s=await init({auto:true,alternate:true})
+  await s.run(1000);assert(s.visible() && s.count(WELCOME)===1)
+  s.power(15);assert(!s.visible(),'Loss of the active secondary prevents display');s.end()
+  s=await init({noRenderer:true});s.d.enableIntegrated();await s.run(10500)
+  assert.equal(s.events.at(-1)[1],'Renderer not responding')
+  assert(!s.visible() && !s.settings.twin24);s.end()
+  s=await init({late:true,auto:true})
   await s.run(1200)
   assert(s.visible() && s.count(WELCOME)===0 && s.count(ACTIVE)===1)
   s.gear('D',1);await s.run(350,5);assert(s.visible())
@@ -258,8 +283,10 @@ async function test() {
   s=await init();s.gear('D',2);s.speed(35);s.d.enableIntegrated();await s.run(500,35)
   assert(!s.clients.length && !s.settings.twin24,'Cannot arm in motion');s.end()
   s=await init({noCC:true});s.d.enableIntegrated();await s.run(21000)
+  assert.equal(s.events.at(-1)[1],'Check Control unavailable')
   assert(!s.visible() && !s.settings.twin24 && !s.clients.some(c=>c.frames),'Missing Check Control must not arm the display');s.end()
   s=await init({noCC:true});s.warn();s.d.enableIntegrated();await s.run(850)
+  assert.equal(s.events.at(-1)[1],'Cluster warning or lock')
   assert(!s.visible() && !s.settings.twin24 && !s.clients.some(c=>c.frames),'Existing active warning must block acquisition');s.end()
   s=await started();s.warn()
   assert(!s.visible() && s.cr.closed,'Check Control must stop the welcome immediately');s.end()
