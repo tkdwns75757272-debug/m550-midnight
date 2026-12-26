@@ -2,6 +2,7 @@
 
 // A motion sample is not a start event. Only the transition to READY can arm
 // automatic cinema. A late start in READY may attach live dials directly in P.
+const control = require('./checkcontrol');
 const makePanel = require('./panel');
 const createGear = require('./gear');
 const makeTelemetry = require('./telemetry');
@@ -15,7 +16,8 @@ module.exports = function create(ctx, options) {
     const opts = options || {};
     const now = opts.now || (() => process.uptime()*1000);
     const get = key => ctx.settings.get(key);
-    const enabled = () => get('mapConfirmed23')===true;
+    const integrated = () => get('twin24')===true;
+    const enabled = () => integrated() || get('mapConfirmed24')===true;
     const gear = createGear();
     const sub = Object.create(null);
     const alive = k => !!sub[k] && sub[k].available===true && !sub[k].error;
@@ -30,6 +32,16 @@ module.exports = function create(ctx, options) {
         message=s;
         if (reporter) { try { reporter(s); } catch (_) {} }
     };
+    const master=control.monitor(now,()=>sub[control.MASTER],check,false);
+    const menu=control.monitor(now,()=>sub[control.KOMBI],check,true);
+    function alertState(t) {
+        // Some MGU releases offer only one of the two sources. Never
+        // ignore an active, invalid or stale source that reported this trip.
+        const m=master.status(t), k=menu.status(t);
+        if(m==='warning'||k==='warning')return 'warning';
+        if((master.seen()&&m!=='clear')||(menu.seen()&&k!=='clear'))return 'unknown';
+        return m==='clear'||k==='clear'?'clear':'unknown';
+    }
     function fresh(t) {
         return raw!==null && t>=stamp && t-stamp<MAX_AGE;
     }
@@ -39,6 +51,7 @@ module.exports = function create(ctx, options) {
     function clearSpeed() { stamp=-Infinity; raw=null; ++seq; nextPoll=0; }
     function finish(s) {
         const old=session;
+        master.idle();menu.idle();
         session=null;
         if (timer) clearInterval(timer);
         timer=null;
@@ -74,6 +87,7 @@ module.exports = function create(ctx, options) {
     }
     function mode(t) {
         if (closed || !session || power!==10 || !linked() || !fresh(t)) return 'off';
+        if (session.side && alertState(t)!=='clear') return 'off';
         const g=gear.read(t);
         if (!g.stage || g.stage==='R' || (g.park && raw!==0)) return 'yield';
         if (g.park && raw===0) return 'park';
@@ -97,6 +111,7 @@ module.exports = function create(ctx, options) {
             if (!park(t)) a.stable=null;
             return;
         }
+        if(a.side && alertState(t)!=='clear')return finish(alertState(t)==='warning'?'Cluster warning or lock':'Check Control unavailable');
         const m=mode(t);
         if (m==='off') return finish('Stopped - stale or missing signal');
         if (!a.live && m!=='park') return finish('Preview ended');
@@ -131,14 +146,20 @@ module.exports = function create(ctx, options) {
             if (session!==a) return;
             const t=now();
             poll(t);
+            if(a.side){master.poll(t);menu.poll(t);}
             if (a.panel) {
                 tel.poll();
                 a.panel.tick();
                 return;
             }
-            if (t>=a.until) return finish('No READY, P or fresh speed');
+            if (t>=a.until) return finish(a.side && alertState(t)!=='clear'?'Check Control unavailable':'No READY, P or fresh speed');
             const p=park(t);
             if (!p) { if (a.startedParked) finish('Requires P at start'); return; }
+            if(a.side && alertState(t)!=='clear'){
+                a.stable=null;
+                if(!a.waiting){status('Checking alerts');a.waiting=true;}
+                return;
+            }
             if (p && a.stable===null) { a.stable=t; a.startedParked=true; }
             if (p && t-a.stable<350) return;
             ensureTelemetry();
@@ -150,8 +171,9 @@ module.exports = function create(ctx, options) {
                 now:now, live:a.live, intro:a.intro && p,
                 data:sample, get:get, status:status, warn:warn,
                 presented:()=>{
-                    if (a.save && session===a && previewOK && park(now())) {
-                        ctx.settings.set('mapConfirmed23',true);
+                    if (a.save && session===a && (a.side||previewOK) && park(now())) {
+                        ctx.settings.set('mapConfirmed24',!a.side);
+                        ctx.settings.set('twin24',a.side);
                         a.save=false;
                         stopped=false;
                     }
@@ -161,15 +183,14 @@ module.exports = function create(ctx, options) {
             a.panel.open();
         } catch(e) { fail(e); }
     }
-    function start(live, intro, side) {
-        if (side && (live || intro)) return;
+    function start(live, intro, side, save) {
         if (closed || session) return;
         if (power!==10) return status('Needs READY and P');
         const t=now(), g=gear.read(t);
         if ((g.stage && !g.park) || (fresh(t) && raw!==0)) return status('Needs confirmed P');
         wasLinked=linked();
         nextPoll=0;
-        session={panel:null,side:!!side,live:live,intro:intro,until:t+7500,stable:null,hold:null,startedParked:false};
+        session={panel:null,side:!!side,live:live,intro:intro,save:!!save,until:t+(side?20000:7500),stable:null,hold:null,startedParked:false};
         status('Checking P and speed');
         if (!opts.manualClock) timer=setInterval(tick,25);
         tick();
@@ -192,9 +213,9 @@ module.exports = function create(ctx, options) {
         if (old===10) return;
         const auto=armed && !spent, late=neverReady;
         neverReady=false;spent=true;armed=false;
-        if (!stopped && enabled() && (auto || late)) start(true,auto);
+        if (!stopped && enabled() && (auto || late)) start(true,auto,integrated());
     }
-    function watch(iface,map) {
+    function watch(iface,map,optional) {
         const wrapped={};
         Object.keys(map).forEach(k=>{
             wrapped[k]=v=>{
@@ -203,14 +224,19 @@ module.exports = function create(ctx, options) {
             };
         });
         try {
-            Promise.resolve(ctx.signals.watch(iface,'1',wrapped,ctx.log)).then(s=>{
+            return Promise.resolve(ctx.signals.watch(iface,'1',wrapped,ctx.log)).then(s=>{
                 sub[iface]=s;
-                if (!closed && (!s || s.error) && iface!==PROGRAM) finish('Missing vehicle interface');
-            }).catch(e=>{if (iface!==PROGRAM) fail(e);});
-        } catch(e) { if (iface!==PROGRAM) fail(e); }
+                if (!closed && (!s || s.error) && !optional && iface!==PROGRAM) finish('Missing vehicle interface');
+                return s;
+            }).catch(e=>{if (!optional && iface!==PROGRAM) fail(e);});
+        } catch(e) { if (!optional && iface!==PROGRAM) fail(e); }
     }
     watch(BOX,{statusGearboxDrive:v=>gear.box(v,now()),DataPowerTrain2:v=>gear.powertrain(v,now())});
     watch(SPEED,{statusCarSpeed2:v=>speed(v,now())});
+    watch(control.MASTER,{basicList:master.receive},true);
+    let rangeCallback=null;
+    const kombi=watch(control.KOMBI,{statusMenuCCMessage:menu.receive,
+        statusRangeTankStatus:v=>{if(rangeCallback)rangeCallback(v);}},true);
     watch(STATE,{VehicleCondition:powerEvent});
     watch(PROGRAM,{dataDisplayGearbox:v=>gear.program(v,now())});
     ctx.settings.onChange(function (key) {
@@ -218,7 +244,10 @@ module.exports = function create(ctx, options) {
         status(session && !park(now())?'Colour saved for next start':'Colour saved');
     });
     function ensureTelemetry() {
-        if (!tel) tel=makeTelemetry(ctx,now,()=>detail||!!(session && session.panel));
+        if (!tel) tel=makeTelemetry(ctx,now,()=>detail||!!(session && session.panel),handlers=>{
+            rangeCallback=handlers.statusRangeTankStatus;
+            return kombi;
+        });
     }
     function setDetail(on) {
         if (detail===on || closed) return;
@@ -251,9 +280,13 @@ module.exports = function create(ctx, options) {
         setDetail:setDetail, readDetail:readDetail,
         leavePreview() { if (session && !session.live) finish('Preview ended'); },
         observe(fn) { reporter=fn;status(message); },
-        sides() {
-            if (session && session.live) return status('Disable live mode to preview');
-            if (!session) { previewOK=false; start(false,false,true); }
+        enableIntegrated() {
+            if (closed || session && session.side) return;
+            if (power!==10 || !gear.read(now()).park) return status('Enable only in READY and P');
+            if (fresh(now()) && raw!==0) return status('Enable only at rest');
+            if (session) finish();
+            previewOK=false;
+            start(true,true,true,true);
         },
         preview() {
             if (session && session.live) return status('Disable live mode to preview');
@@ -265,13 +298,13 @@ module.exports = function create(ctx, options) {
             if (fresh(now()) && raw!==0) return status('Enable only at rest');
             if (session || !previewOK) return status('Finish preview in P first');
             if (!park(now())) return status('Needs confirmed P');
-            start(true,false);
-            if (session) session.save=true;
+            start(true,false,false,true);
         },
         stop() {
             stopped=true;previewOK=false;
             finish('Disabled - original display');
-            ctx.settings.set('mapConfirmed23',false);
+            ctx.settings.set('twin24',false);
+            ctx.settings.set('mapConfirmed24',false);
         },
         tick:tick, shutdown:shutdown
     };

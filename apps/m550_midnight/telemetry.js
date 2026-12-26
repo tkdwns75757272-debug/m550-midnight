@@ -31,7 +31,7 @@ function tyres(v, prefix, limit, convert) {
     });
 }
 
-module.exports = function telemetry(bg, now, duringShow) {
+module.exports = function telemetry(bg, now, duringShow, sharedKombi) {
     const data = Object.create(null);
     let epoch = 0;
     const providers = [];
@@ -95,7 +95,8 @@ module.exports = function telemetry(bg, now, duringShow) {
                     });
                 };
             }
-            const sub = bg.signals.watch(iface, '1', handlers, bg.log, !duringShow && pollMs ? {pollMs: pollMs} : undefined);
+            const sub = sharedKombi && iface==='de.bmw.infotainment.KombiIF' ?
+                sharedKombi(handlers) : bg.signals.watch(iface, '1', handlers, bg.log, !duringShow && pollMs ? {pollMs: pollMs} : undefined);
             Promise.resolve(sub).then(function (s) {
                 source.sub = s;
                 if (!active(source)) clear(source);

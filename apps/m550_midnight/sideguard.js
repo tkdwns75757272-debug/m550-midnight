@@ -132,8 +132,8 @@ function checkStatus(text, active, monitor) {
     return target && slot && (!active || layers.size === 2) ? '' : unknown;
 }
 
-// Caller supplies connection and expiry timers, enforces P and fresh zero
-// speed, and owns both layer refs. Never activate either on preflight alone.
+// The caller checks P and zero speed before starting, monitors drive
+// signals and expires both layers. Never activate either on preflight alone.
 module.exports = function preflight(cr, onFree, abort) {
     const monitor = makeMonitor();
     let closed = false, started = false, acquiring = false, shown = false;

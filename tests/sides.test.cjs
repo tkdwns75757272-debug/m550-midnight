@@ -12,6 +12,20 @@ const protectedRegions=[
     [680,597,1222,720],[1234,587,1265,631],[745,0,1176,120],
     [310,651,707,720],[1360,650,1446,720]
 ];
+// Measured trim pixels, including the two anti-aliased ends. Keep every
+// adjacent lamp pixel transparent. Coordinates are independent of allowed().
+const trimPixels=new Set();
+function trimRow(y,x,end){
+    for(;x<=end;x++)trimPixels.add(y*width+x);
+}
+trimRow(315,103,103);
+for(let y=324;y<=371;y++){
+    const left=y<=328||y>=369?100:y<=332||y>=364?99:y<=340||y>=359?98:97;
+    trimRow(y,left,100);
+}
+assert.equal(trimPixels.size,138);
+for(let y=433;y<=437;y++)trimRow(y,507-y,y===434||y===435?76:75);
+assert.equal(trimPixels.size,160);
 function reconstruct(before,frame,dest){
     patch(before,frame,(rects,b)=>{
         if(!rects)return b.copy(dest);
@@ -40,8 +54,12 @@ function reconstruct(before,frame,dest){
         const alpha=(x,y)=>empty[j][4*((y-box.y)*width+x-box.x)+3];
         for(const [l,t,r,b] of masks){
             for(let y=t;y<Math.min(b,box.y+height);y++)
-                for(let x=Math.max(l,box.x);x<Math.min(r,box.x+width);x++)assert.equal(alpha(x,y),0);
+                for(let x=Math.max(l,box.x);x<Math.min(r,box.x+width);x++){
+                    const trim=j===0 && trimPixels.has(y*width+x);
+                    assert.equal(alpha(x,y),trim?255:0);
+                }
         }
+        if(!j)for(const k of trimPixels)assert.equal(empty[0][k*4+3],255,'Expected opaque trim');
         if(!j)for(let y=568;y<=677;y++)for(let x=476;x<=586;x++){
             if((x-531)*(x-531)+(y-623)*(y-623)<53*53)assert.equal(alpha(x,y),0);
         }
@@ -90,4 +108,4 @@ function reconstruct(before,frame,dest){
     const invalid=draw({speed:-2,rpm:NaN,oil:999,coolant:300},'auto');
     invalid.forEach((frame,j)=>assert(frame.equals(empty[j])));
 }
-console.log('PASS: four-wheel readings, protected pixels, factory scale centres, reversible sweeps and packet reconstruction.');
+console.log('PASS: four-wheel readings, protected pixels, 160 opaque trim pixels, factory scale centres, reversible sweeps and packet reconstruction.');

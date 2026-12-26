@@ -1,10 +1,10 @@
 {
   "id": "m550_midnight",
   "title": "M550i Midnight",
-  "description": "G30 integrated dial preview in Park with live tyre, temperature, fuel, mode and boost data. Check stock indications. The legacy compact view is separate.",
+  "description": "M550i integrated instruments with a parked welcome, continuous dials and tyre readings. Opt in while stationary. Yields to detected alerts and signal loss.",
   "vendor": "custom",
   "loggingId": "M55N",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "autostart": true,
   "shared": [
     "cluster_render_client.js"
@@ -32,7 +32,8 @@
     },
     "de.bmw.infotainment.KombiIF": {
       "statusRangeTankStatus": "rs",
-      "_optional": "Fuel in litres and driving range"
+      "_optional": "Fuel, driving range and instrument cluster Check Control status",
+      "statusMenuCCMessage": "rs"
     },
     "de.bmw.infotainment.misc.MDrive": {
       "dataDisplayGearbox": "s",
@@ -50,6 +51,10 @@
       "statusTyrePressure": "rs",
       "statusTyreTemperature": "rs",
       "_optional": "Tyre pressure and temperature"
+    },
+    "de.bmw.infotainment.checkcontrol.CheckControlMaster": {
+      "basicList": "rs",
+      "_optional": "Check Control messages when this service is offered"
     }
   },
   "screens": [
@@ -67,7 +72,7 @@
         [
           "button",
           "SIDES",
-          "통합 계기판 · P단 미리보기"
+          "웰컴 + 통합 계기판 켜기"
         ],
         [
           "button",

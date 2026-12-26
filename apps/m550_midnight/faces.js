@@ -1,5 +1,5 @@
 'use strict';
-// Both the stationary preview and the desktop simulation render this same buffer.
+// The live dials and the desktop simulation render this same buffer.
 // All pointer paint modifies RGB only. Alpha is fixed by the calibrated atlas.
 const fs=require('fs'),path=require('path'),zlib=require('zlib');
 const geom=require('./geometry'),index=require('./side-index');

@@ -5,10 +5,11 @@ const mgu=require('./kit/mgu');
 const controller=require('./driver');
 const messages={
     'Checking panel':'양쪽 계기판 영역 확인 중',
-    'Side preview':'통합 계기판 · P단 미리보기 15초',
-    'Side complete':'통합 미리보기 완료 · 순정 표시 복귀',
-    'Off - preview in P':'꺼짐 · P단에서 미리보기',
-    'Enabled - waiting for READY':'지도형 자동 표시 · 주행 준비 대기',
+    'Integrated active':'통합 계기판 표시 중 · 자동 실행 켜짐',
+    'Checking alerts':'차량 경고 확인 중 · 순정 표시 유지',
+    'Check Control unavailable':'차량 경고 신호 미확인 · 순정 표시 유지',
+    'Off - preview in P':'꺼짐 · 주행 준비 상태에서 P단으로 켜기',
+    'Enabled - waiting for READY':'자동 표시 켜짐 · 주행 준비 대기',
     'Checking P and speed':'P단 및 정지 상태 확인 중',
     'Checking map slot':'순정 지도 사용 여부 확인 중',
     'Needs READY and P':'주행 준비 상태와 P단이 필요합니다',
@@ -43,12 +44,13 @@ mgu.run({
         if (bg.settings.get('twinV2')===true) bg.settings.set('twinV2',false);
         if (bg.settings.get('mapConfirmed21')===true) bg.settings.set('mapConfirmed21',false);
         if (bg.settings.get('mapConfirmed22')===true) bg.settings.set('mapConfirmed22',false);
-        return bg.settings.get('mapConfirmed23')===true ? controller(bg) : null;
+        if (bg.settings.get('mapConfirmed23')===true) bg.settings.set('mapConfirmed23',false);
+        return bg.settings.get('twin24')===true || bg.settings.get('mapConfirmed24')===true ? controller(bg) : null;
     },
     start(ctx) {
         const d=ctx.background || controller(ctx);
         d.observe(msg=>Promise.resolve(ctx.ui.text('STATUS',translate(msg))).catch(()=>{}));
-        ctx.ui.onClick('SIDES',d.sides);
+        ctx.ui.onClick('SIDES',d.enableIntegrated);
         ctx.ui.onClick('PREVIEW',d.preview);
         ctx.ui.onClick('ENABLE',d.enable);
         ctx.ui.onClick('STOP',d.stop);
