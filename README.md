@@ -49,3 +49,15 @@ BMW iDrive 7용 비공식 계기판 앱입니다. **웰컴 + 통합 계기판 �
 - [bimmer-lab/apps](https://github.com/bimmer-lab/apps/tree/bfecc14c23053159a461fe39f8977fa9686d66bf)의 빌드 도구와 런타임 일부가 포함되어 있습니다. [MIT 라이선스](LICENSE)와 [kit 라이선스](kit/LICENSE)를 참고하세요.
 - [클러스터 렌더링 클라이언트](shared/cluster_render_client.js)는 MPL 2.0을 따릅니다. 글꼴과 제삼자 코드에 관한 고지는 [NOTICE](apps/m550_midnight/NOTICE)에 있습니다.
 - BMW, bimmer-lab, MGU Store 운영진의 공식 배포물이 아닙니다. BMW SDK는 배포하지 않습니다.
+
+## G30 배기 플랩 앱
+
+이 저장소에는 계기판 앱과 별도로 **G30 배기 플랩** 앱(`apps/g30_flap`)이 있습니다.
+
+- 에코 프로 계열만 빼고 모든 주행 모드에서 양쪽 플랩을 항상 열림
+- 엔진 시동(rpm 400) 순간 즉시 OPEN 전송, 5초마다 재송신
+- 스티어링 휠 Cancel 3초 길게: 상시 열림 ON/OFF (끄면 순정)
+- D·고rpm에서도 자동 닫힘 없음
+
+설치·처음 한 번의 Cancel 학습·한계는 [앱 안내](apps/g30_flap/README_KO.md)를 보세요.
+로컬 시험: `node tests/g30_flap.test.cjs`
