@@ -91,6 +91,9 @@ function test() {
     good.r.targets.forEach((x) => x.run());
     assert.deepStrictEqual(good.calls, ['open','close','oem','drive']);
     assert(good.lines.includes('양쪽 요청 수락'));
+    assert(frame({programmeSaved:true}).lines.includes('상시 열림 켜짐 · 저장 확인'));
+    assert(frame({programmeSaved:false}).lines.includes('설정 저장 미확인'));
+    assert(!frame({programmeSaved:true,demo:true}).lines.includes('상시 열림 켜짐 · 저장 확인'));
     assert(good.lines.includes('명령값  10%'));
     assert(good.lines.includes('실제 플랩 위치는 확인할 수 없습니다'));
     assert(!good.lines.includes('열림'));

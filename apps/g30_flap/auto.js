@@ -71,7 +71,8 @@ class AutoFlap {
         this.paused = false;
         this.fault = false;
         const program = action === 'DRIVE' ? 'on' : 'off';
-        if (this.get('driveLink') !== program) this.set('driveLink', program);
+        // Re-selecting a programme also retries a previously failed save.
+        this.set('driveLink', program);
         this.retry = true;
         if (action === 'OEM' && (this.c.real || this.active || this.c.state.releasePending)) this.forceRelease = true;
         return this.tick();

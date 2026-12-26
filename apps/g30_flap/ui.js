@@ -134,7 +134,12 @@ function draw(cv, G, t, v, acts) {
     G.stripes(cv, t, 42, G.TOP + 34, 74);
     text(cv, v.driveName || '주행 모드 미확인', 136, G.TOP + 46, 29, t.text, 380);
     cv.fillRect(541, G.TOP + 21, 1.5, 31, t.tick);
-    text(cv, follow ? '상시 열림 설정 켜짐' : '상시 열림 설정 꺼짐', 568, G.TOP + 45, 25, follow ? t.accent2 : muted, 366);
+    const saveError = v.programmeSaved === false;
+    const programme = sim ? '데모 · 차량 전송 안 함' : !v.armedSetting ? '실제 제어 꺼짐' :
+        follow && v.programmeSaved && v.armedSetting ? '상시 열림 켜짐 · 저장 확인' :
+        follow ? '상시 열림 설정 켜짐' : '상시 열림 설정 꺼짐';
+    text(cv, saveError ? '설정 저장 미확인' : programme, 568, G.TOP + 45, 25,
+        saveError ? t.warn : follow ? t.accent2 : muted, 366);
     const engine = sim ? '데모 데이터' : v.running ? '엔진 작동 중' : '시동 신호 대기';
     text(cv, engine, 1228, G.TOP + 45, 24, muted, 315, 'right');
     cv.fillRect(1256, G.TOP + 21, 1.5, 31, t.tick);

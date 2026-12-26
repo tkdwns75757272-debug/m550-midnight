@@ -89,6 +89,7 @@ function observe(ctx, changed, now) {
         const ready = power === 10 || power === 'FAHREN';
         return {
             rpm:validRaw(raw) ? raw / 4 : null, drive:read('drive'), ready,
+            switchingOff:power === 12 || power === 'FAHRBEREITSCHAFT_BEENDEN' || power === 5 || power === 'WOHNEN',
             park:ready && (gear === 'P' || gear === 1) && read('speed') === 0,
         };
     }

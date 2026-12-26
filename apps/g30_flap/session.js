@@ -2,6 +2,24 @@
 const { AutoFlap } = require('./auto');
 const { observe } = require('./vehicle');
 
+// Discovery is read-only. The hold setting in AutoFlap controls writes.
+const STARTUP_RETRY_MS = 1000;
+const IDLE_RETRY_MS = 15000;
+
+// The kit updates memory even when saving settings fails. Verify only the
+// programme fields at startup and after changes, never on the polling timer.
+function savedProgramme(settings) {
+    if (!settings.file) return null;
+    try {
+        const fs = require('fs');
+        if (!fs.existsSync(settings.file) && settings.get('arm') === 'off' &&
+            settings.get('driveLink') === undefined) return null;
+        const stored = JSON.parse(fs.readFileSync(settings.file, 'utf8'));
+        return ['arm','driveLink','demo'].every(k => stored[k] === settings.get(k)) &&
+            (stored.arm !== 'on' || stored._reset_arm === settings.get('_reset_arm'));
+    } catch (_) { return false; }
+}
+
 // One owner for the whole app lifetime. Opening, closing or repainting a
 // screen does not send a request and cannot create a second hold timer.
 function createSession(ctx, options) {
@@ -9,17 +27,32 @@ function createSession(ctx, options) {
     const now = opt.now || (() => process.uptime() * 1000);
     const get = k => ctx.settings.get(k);
     const set = (k,v) => ctx.settings.set(k,v);
-    let stopped = false, panic = false, refreshing = false, refreshAgain = false, nextScan = 0;
+    let stopped = false, panic = false, refreshing = false, refreshAgain = false;
+    let lastScan = -Infinity, recheck = false;
+    let saved = savedProgramme(ctx.settings);
     let visible = () => false, paint = () => {}, timer = null, pending = null;
     let demoMode = 'OEM', lastLink = null;
     const permitted = () => !stopped && !panic && get('arm') === 'on' && ['off','auto'].indexOf(get('demo')) >= 0;
     const Controller = opt.Controller || require('./controller').Controller;
     const CancelHold = opt.CancelHold || require('./cancel_hold').CancelHold;
     const c = new Controller(ctx, {enabled:permitted});
-    const signals = (opt.observe || observe)(ctx, () => run(auto.tick()), now);
+    const signals = (opt.observe || observe)(ctx, onSignal, now);
     const live = () => signals.snapshot();
-    const enabled = () => permitted() && !refreshing && !!(c.link && c.link.available);
+    const enabled = () => permitted() && !refreshing && !recheck && !!(c.link && c.link.available);
     const auto = new AutoFlap({controller:c, get, set, live, enabled, now, onChange:() => paint()});
+    // The head unit may outlive the engine. Never carry the old successful
+    // discovery into the next ignition cycle or treat signal loss as a start.
+    function trackShutdown() {
+        if (live().switchingOff) {
+            recheck = true;
+            lastScan = -Infinity;
+        }
+    }
+    function onSignal() {
+        if (stopped) return;
+        trackShutdown();
+        return run(auto.tick());
+    }
     function run(p) {
         return Promise.resolve(p).catch(() => {
             ctx.log.warn('제어 요청 오류 · 반복 중지');
@@ -43,9 +76,13 @@ function createSession(ctx, options) {
                     refreshAgain = false;
                     await auto.release();
                     if (stopped) break;
+                    const wasReady = live().ready === true;
+                    if (wasReady && permitted() && c.link && c.link.available) recheck = false;
                     if (start) { start = false; await c.start(); }
                     else await c.refresh();
-                    nextScan = now() + 15000;
+                    // A failed pre-ignition scan must not delay the first READY
+                    // attempt. For slow replies count from completion, never queue.
+                    lastScan = wasReady && !recheck ? now() : -Infinity;
                 } while (refreshAgain && !stopped);
             } finally {
                 pending = null;
@@ -58,16 +95,29 @@ function createSession(ctx, options) {
     function check() {
         if (stopped) return;
         signals.poll();
-        if (permitted() && !refreshing && c.blocked && !c.state.releasePending && !c.state.busy &&
-            c.link && c.link.available && live().ready && now() >= nextScan) {
-            nextScan = now() + 15000;
-            return refresh(false);
+        trackShutdown();
+        if (permitted() && !pending && !refreshing && (recheck || c.blocked) && !c.state.releasePending &&
+            !c.state.busy && !auto.active && !auto.inflight && !auto.fault &&
+            c.link && c.link.available && live().ready === true && !hold.polling && !hold.learning) {
+            const plan = auto.plan();
+            const startup = auto.linkOn && plan.running && plan.family === 'OPEN';
+            const interval = startup ? STARTUP_RETRY_MS : IDLE_RETRY_MS;
+            if (now() - lastScan >= interval) return refresh(false);
         }
         return run(auto.tick());
     }
     function press(action) {
         if (stopped) return Promise.resolve(false);
-        if (action === 'OEM' && c.state.releasePending) return run(auto.press('OEM'));
+        if (action === 'OEM' && c.state.releasePending) {
+            const readyAtPress = live().ready === true;
+            return run(auto.press('OEM')).then(() => {
+                // Preserve both positive manual hand-back replies on screen.
+                // The controller has checked both paths, and OEM disables DRIVE.
+                if (readyAtPress && live().ready === true && c.real && !c.blocked &&
+                    c.state.requested === 'OEM' && c.state.accepted === true) recheck = false;
+                paint();
+            });
+        }
         if (get('demo') === 'on' || get('arm') !== 'on') {
             if (get('demo') === 'on' || (get('demo') === 'auto' && live().rpm === null)) demoMode = action;
             paint();
@@ -79,6 +129,7 @@ function createSession(ctx, options) {
     function view() {
         const d = live();
         const v = Object.assign({}, c.view(), auto.view(), {wheel:hold.view(), armedSetting:get('arm') === 'on'});
+        v.programmeSaved = saved;
         v.lastRequest = c.state.requested;
         v.canManual = auto.plan().enabled;
         v.busy = !!(refreshing || auto.inflight || v.busy);
@@ -97,6 +148,8 @@ function createSession(ctx, options) {
             v.accepted = null;
             v.banks = [0,1].map(() => ({present:false,accepted:null,commandedPct:null}));
         } else if (panic && !v.releasePending) v.note = {text:'제어 중지',warn:true};
+        else if (permitted() && recheck && !v.releasePending && !auto.fault)
+            v.note = {text:d.ready ? '제어기 두 대 확인 대기' : '시동 및 회전수 신호 대기',warn:false};
         else if (permitted() && !refreshing && !enabled() && !v.releasePending && !auto.fault)
             v.note = {text:'차량 연결 대기',warn:true};
         return v;
@@ -113,6 +166,7 @@ function createSession(ctx, options) {
     hold.start();
     ctx.settings.onChange(k => {
         if (stopped) return;
+        saved = savedProgramme(ctx.settings);
         if (k === 'arm' || k === 'demo') { demoMode = 'OEM'; refresh(false); }
         if (k === 'closeLimit' || k === 'hold') run(auto.tick());
         paint();

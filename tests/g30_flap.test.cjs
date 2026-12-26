@@ -113,7 +113,10 @@ async function telemetry() {
     bus.emit('rpm',3600);bus.proxy('rpm').available(false);bus.emit('rpm',4000);bus.proxy('rpm').available(true);
     assert.strictEqual(s.snapshot().rpm,null);
     time+=5000;assert.strictEqual(s.snapshot().drive,null);
-    bus.emit('power',12);assert(!s.snapshot().ready);s.stop();
+    bus.emit('power',12);assert(!s.snapshot().ready);assert(s.snapshot().switchingOff);
+    bus.emit('power','WOHNEN');assert(s.snapshot().switchingOff);
+    bus.emit('power','FAHREN');assert(!s.snapshot().switchingOff);
+    bus.proxy('power').available(false);assert(!s.snapshot().switchingOff);s.stop();
 }
 async function session() {
     const bus=virtualSignals();

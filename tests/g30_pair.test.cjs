@@ -80,7 +80,166 @@ function setup(overrides) {
 const flags=(state,key)=>state.banks.map(bank=>bank[key]);
 const summary=bus=>bus.writes.map(q=>[q.i,q.path,q.op].join('/'));
 
+// The session uses the production controller with the in-memory bus above.
+// No screen, user action, wall clock or real transport is involved.
+async function background(options = {}) {
+    const {createSession} = require('../apps/g30_flap/session');
+    const {bus} = setup({missing:1});
+    const cfg = Object.assign({arm:'on',demo:'auto',driveLink:'on',hold:'fast'},options);
+    const live = {ready:false, rpm:0, drive:4};
+    let now = 0;
+    const ctx = {
+        signals:bus, app:{on(){}}, log:{info(){},warn(msg){errors.push(msg);}},
+        settings:{get:key=>cfg[key],set(key,v){cfg[key]=v;},onChange(){}}
+    };
+    class Wheel { start(){} stop(){} view(){return {};} }
+    const session = createSession(ctx, {
+        Controller, CancelHold:Wheel, timer:false, now:()=>now,
+        observe:()=>({start(){},poll(){},stop(){},snapshot:()=>live})
+    });
+    await session.ready;
+    const check = (ms,changes) => {
+        now = ms;
+        Object.assign(live,changes);
+        return session.check();
+    };
+    return {bus,session,check,scans:()=>bus.reads.filter(x=>x[1]==='index').length};
+}
+
+async function startup() {
+    const running = {ready:true,rpm:1100};
+    const open = ['0/el/adjust','1/el/adjust'];
+    {
+        const {bus,session,check,scans} = await background();
+        await check(100);
+        assert.equal(scans(),1);
+        await check(200,running); // immediate check when READY follows a failed boot scan
+        assert.equal(scans(),2);
+        await check(1199);
+        assert.equal(scans(),2);
+        await check(1200);
+        assert.equal(scans(),3);
+        assert.deepEqual(summary(bus),[]); // second bank is still missing
+        bus.missing = null;
+        await check(2199);
+        assert.deepEqual(summary(bus),[]);
+        await check(2200);
+        assert.deepEqual(summary(bus),open);
+        assert.equal(session.view().holding,true);
+        for (let t=2300;t<7200;t+=100) await check(t);
+        assert.equal(scans(),4);
+        assert.deepEqual(summary(bus),open);
+        await check(7200);
+        assert.deepEqual(summary(bus),open.concat(open));
+        await session.stop();
+        assert.deepEqual(summary(bus).slice(-2),['0/el/release','1/el/release']);
+    }
+    {
+        const {bus,session,check,scans} = await background();
+        let resume,entered;
+        const ready = new Promise(r=>{entered=r;});
+        const gate = new Promise(r=>{resume=r;});
+        const physical = bus.diag.physical.bind(bus.diag);
+        let calls = 0;
+        bus.diag.physical = async (...args) => {
+            if (++calls===1) { entered(); await gate; }
+            return physical(...args);
+        };
+        const pending = check(100,running);
+        await ready;
+        for (let t=200;t<=3200;t+=100) await check(t);
+        assert.equal(calls,1);
+        resume();
+        await pending;
+        assert.equal(scans(),2);
+        bus.missing = null;
+        await check(4199);
+        assert.equal(scans(),2); // retry delay runs from the end of the slow scan
+        await check(4200);
+        assert.deepEqual(summary(bus),open);
+        await session.stop();
+    }
+    for (const cfg of [{arm:'off'},{demo:'on'},{driveLink:'off'}]) {
+        const {bus,session,check,scans} = await background(cfg);
+        bus.missing = null;
+        await check(100,running);
+        await check(15000);
+        assert.deepEqual(summary(bus),[]);
+        if (cfg.driveLink!=='off') assert.equal(scans(),0);
+        await session.stop();
+    }
+    {
+        const {bus,session,check} = await background();
+        bus.missing = null;
+        await check(100,{ready:true,rpm:400});
+        await check(200,{rpm:1100,drive:7});
+        await check(300,{rpm:null,drive:4});
+        assert.deepEqual(summary(bus),[]);
+        await check(400,{rpm:400.25});
+        assert.deepEqual(summary(bus),open);
+        await session.stop();
+    }
+    {
+        const {bus,session,check,scans} = await background();
+        bus.missing = null;
+        bus.reply = q=>q.i===1 && q.op==='adjust' ? 'refuse' : '';
+        await check(100,running);
+        const requests = summary(bus);
+        assert(requests.some(x=>x.endsWith('/release')));
+        for (let t=1100;t<=20100;t+=1000) await check(t);
+        assert.deepEqual(summary(bus),requests);
+        assert.equal(scans(),2);
+        await session.stop();
+    }
+    {
+        // A second start with no app restart must not reuse the previous pair.
+        const {bus,session,check,scans} = await background();
+        bus.missing = null;
+        await check(100,running);
+        await check(200,{ready:false,rpm:0,switchingOff:true});
+        const returned = open.concat('0/el/release','1/el/release');
+        assert.deepEqual(summary(bus),returned);
+        bus.missing = 1;
+        await check(300,{...running,switchingOff:false});
+        assert.equal(scans(),3);
+        assert.deepEqual(summary(bus),returned);
+        bus.missing = null;
+        await check(1299);
+        assert.deepEqual(summary(bus),returned);
+        await check(1300);
+        assert.deepEqual(summary(bus),returned.concat(open));
+        await session.stop();
+    }
+    {
+        // A failed hand-back is distinct from an unrecognised pair.
+        const {bus,session,check} = await background();
+        bus.missing = null;
+        await check(100,running);
+        bus.reply = q=>q.i===1 && q.op==='release' ? 'timeout' : '';
+        await check(200,{ready:false,rpm:0,switchingOff:true});
+        assert(session.view().releasePending);
+        bus.reply = null;
+        const writes = summary(bus);
+        await check(300,{...running,switchingOff:false});
+        await check(20300);
+        assert.deepEqual(summary(bus),writes);
+        assert(session.view().releasePending);
+        await session.press('OEM');
+        assert.equal(session.view().releasePending,false);
+        assert.equal(session.view().selected,'OEM');
+        await check(20400);
+        assert.equal(session.view().accepted,true);
+        assert.equal(session.view().lastRequest,'OEM');
+        assert.deepEqual(summary(bus).slice(-2),['0/el/release','1/el/release']);
+        await session.press('DRIVE');
+        assert.deepEqual(summary(bus).slice(-2),open);
+        await session.stop();
+    }
+    console.log('PASS: no-UI startup, 1s discovery, serial slow responses, paired 5s hold and fault stop.');
+}
+
 async function run() {
+    await startup();
     for (const config of [{arm:'off'},{enabled:false}]) {
         const {c,bus}=setup(config);
         await c.start(); await c.refresh();
