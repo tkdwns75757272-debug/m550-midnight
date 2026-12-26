@@ -4,7 +4,8 @@
   "description": "M550i integrated instruments with a parked welcome, continuous dials and tyre readings. Opt in while stationary. Yields to detected alerts and signal loss.",
   "vendor": "custom",
   "loggingId": "M55N",
-  "version": "2.4.1",
+  "version": "2.4.2",
+  "maxDiskUsage": 20971520,
   "autostart": true,
   "shared": [
     "cluster_render_client.js"

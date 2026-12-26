@@ -23,16 +23,20 @@ function copy(rs,data){
     }
     assert.equal(p,data.length);
 }
+const original=crypto.createHash('sha256');
 let prev=null;
 for(let i=0;i<frames;i++){
     const b=wide.frame(i);
     assert.equal(b.length,w*rows);
+    original.update(b);
     unique.add(crypto.createHash('sha256').update(b).digest('hex'));
     wide.changes(prev,b,copy);
     assert(target.equals(b));
     prev=b;
 }
 assert.equal(unique.size,106);
+// Digest of all 106 decoded 2.4.1 master frames in playback order.
+assert.equal(original.digest('hex'),'499f36c784244ec53b941c2d80489f5541fe6d2173848c2f1685adc7215c681e');
 // A slower link skips source frames. Apply those deltas to the last sent frame.
 for(const i of [0,3,9,12,18,37,39,60,75,90,105]){
     const b=wide.frame(i);

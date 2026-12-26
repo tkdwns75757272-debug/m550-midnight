@@ -6,9 +6,14 @@ const media=require('../apps/m550_midnight/media');
 const crypto=require('crypto');
 const fs=require('fs');
 const path=require('path');
-const pack=fs.statSync(path.join(__dirname,'../apps/m550_midnight/media.pack'));
+const base=path.join(__dirname,'../apps/m550_midnight');
+assert(!fs.existsSync(path.join(base,'media.pack')), 'do not ship duplicate movies');
+const manifest=require('../apps/m550_midnight/app.json');
+assert.equal(manifest.maxDiskUsage,20971520);
+const payload=fs.readdirSync(base).reduce((n,f)=>n+fs.statSync(path.join(base,f)).size,0);
+assert(payload+5*1024*1024<=manifest.maxDiskUsage,'leave room for runtime and SDK');
 const dest=Buffer.alloc(416*208*4);
-let prior=null,offset=0;
+let prior=null;
 const hashes=new Set();
 function update(b){
     assert.equal(b.length,dest.length);
@@ -30,14 +35,18 @@ function update(b){
 }
 assert.equal(media.frames,106);
 for(let i=0;i<media.frames;i++){
-    const entry=media.blocks['f'+i];
-    assert.equal(entry[0],offset);
-    offset+=entry[1];
     const frame=art.frame(i);
+    for(let k=0;k<frame.length;k+=4){
+        const x=(k/4)%416,y=Math.floor(k/(416*4));
+        assert.equal(frame[k+3],255);
+        if(x<4 || x>=412 || y<27 || y>=180)assert(!(frame[k]|frame[k+1]|frame[k+2]));
+    }
     update(frame);
     hashes.add(crypto.createHash('sha256').update(frame).digest('hex'));
 }
-assert.equal(offset,pack.size);
+assert.equal(media.fps,24);
+assert.throws(()=>art.frame(-1));
+assert.throws(()=>art.frame(106));
 assert.equal(hashes.size,media.frames);
 const paint=art.create();
 for(const look of ['auto','comfort','backdrop','night']){

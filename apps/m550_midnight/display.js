@@ -1,27 +1,7 @@
 'use strict';
-const fs=require('fs');
-const path=require('path');
-const zlib=require('zlib');
 const media=require('./media');
 const instruments=require('./instruments');
-const W=416,H=208,N=W*H*4;
-function frame(i) {
-    const a=media.blocks['f'+i];
-    if (!a || a[2]!==N || a[1]>N+512) throw Error('Invalid intro');
-    const def=Buffer.alloc(a[1]);
-    const fd=fs.openSync(path.join(__dirname,'media.pack'),'r');
-    try {
-        let used=0;
-        while (used<a[1]) {
-            const got=fs.readSync(fd,def,used,a[1]-used,a[0]+used);
-            if(!got) throw Error('Incomplete intro');
-            used+=got;
-        }
-    } finally {fs.closeSync(fd);}
-    const px=zlib.inflateSync(def);
-    if(px.length!==N) throw Error('Bad texture');
-    return px;
-}
+const frame=media.frame;
 // Compute damage in sixteen independent tiles. Upload changed pixels only,
 // including the part of the filled arc the pointer vacated on deceleration.
 function patch(before,after,send,width,height) {
