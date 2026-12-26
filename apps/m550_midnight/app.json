@@ -4,7 +4,7 @@
   "description": "M550i integrated instruments with a parked welcome, continuous dials and tyre readings. Opt in while stationary. Yields to detected alerts and signal loss.",
   "vendor": "custom",
   "loggingId": "M55N",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "autostart": true,
   "shared": [
     "cluster_render_client.js"
@@ -61,13 +61,13 @@
     {
       "name": "MAIN",
       "kind": "menu",
-      "title": "M550i Midnight",
+      "title": "M550i 미드나이트",
       "settings": true,
       "items": [
         [
           "text",
           "STATUS",
-          "신호 확인 중"
+          "차량 신호 확인 중"
         ],
         [
           "button",
@@ -82,17 +82,17 @@
         [
           "button",
           "CENTER",
-          "중앙 화면 계기판"
+          "중앙 화면에서 차량 정보 보기"
         ],
         [
           "button",
           "PREVIEW",
-          "기존 소형 지도형 · 웰컴 미리보기"
+          "소형 계기판 미리보기 · 15초"
         ],
         [
           "button",
           "ENABLE",
-          "기존 소형 지도형만 자동 표시"
+          "소형 계기판 자동 실행 켜기"
         ]
       ]
     },
@@ -112,24 +112,30 @@
       "options": [
         [
           "auto",
-          "주행 모드 연동"
+          "주행 모드에 맞춤"
         ],
         [
           "backdrop",
-          "스포츠"
+          "스포츠 · 빨간색 강조"
         ],
         [
           "comfort",
-          "아이스"
+          "아이스 · 하늘색"
         ],
         [
           "night",
-          "앰버"
+          "앰버 · 주황색"
         ]
       ]
     }
   ],
   "config": {
     "target": "panel"
+  },
+  "strings": {
+    "ko_KR": {
+      "SID_M550_MIDNIGHT_REPO_CREDITS_TITLE": "iDrive 7 맞춤 앱 · 원본 프로젝트",
+      "SID_M550_MIDNIGHT_REPO_CREDITS_LINK": "깃허브 · github.com/cauliflowermossgrape/idrive7-apps"
+    }
   }
 }
