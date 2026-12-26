@@ -55,6 +55,7 @@ class DiagLink {
         try {
             const r = await this.diag.physical(addr, sid, data, timeout, matches,
                 {maxRetries:0, hardTimeoutMs:timeout, callTimeoutMs:timeout});
+            if (r === null) return {ok:false,noReply:true};
             if (!this.available || this.epoch !== epoch || !r || !r.length ||
                 !Array.from(r).every(b => Number.isInteger(b) && b >= 0 && b < 256) || !matches(r))
                 return {ok:false};

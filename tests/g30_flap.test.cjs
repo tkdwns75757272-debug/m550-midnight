@@ -116,6 +116,14 @@ async function telemetry() {
     bus.emit('power',12);assert(!s.snapshot().ready);assert(s.snapshot().switchingOff);
     bus.emit('power','WOHNEN');assert(s.snapshot().switchingOff);
     bus.emit('power','FAHREN');assert(!s.snapshot().switchingOff);
+    assert(!s.snapshot().freshForReturn);
+    bus.emit('speed',0);bus.emit('drive',4);bus.emit('rpm',4000);
+    assert(!s.snapshot().freshForReturn);
+    bus.emit('gear','P');
+    assert(s.snapshot().freshForReturn && s.snapshot().park);
+    bus.emit('speed',1);assert(!s.snapshot().park && s.snapshot().moving);
+    bus.emit('power',12);bus.emit('power',10);
+    assert(!s.snapshot().freshForReturn && !s.snapshot().moving);
     bus.proxy('power').available(false);assert(!s.snapshot().switchingOff);s.stop();
 }
 async function session() {

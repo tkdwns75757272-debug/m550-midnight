@@ -29,6 +29,7 @@ function createSession(ctx, options) {
     const set = (k,v) => ctx.settings.set(k,v);
     let stopped = false, panic = false, refreshing = false, refreshAgain = false;
     let lastScan = -Infinity, recheck = false;
+    let recovery = null, lastReturn = -Infinity;
     let saved = savedProgramme(ctx.settings);
     let visible = () => false, paint = () => {}, timer = null, pending = null;
     let demoMode = 'OEM', lastLink = null;
@@ -38,19 +39,22 @@ function createSession(ctx, options) {
     const c = new Controller(ctx, {enabled:permitted});
     const signals = (opt.observe || observe)(ctx, onSignal, now);
     const live = () => signals.snapshot();
-    const enabled = () => permitted() && !refreshing && !recheck && !!(c.link && c.link.available);
+    const enabled = () => permitted() && !refreshing && !recheck && !!(c.link && c.link.available) &&
+        (!recovery || (recovery.opening && !recovery.cancelled && live().park === true));
     const auto = new AutoFlap({controller:c, get, set, live, enabled, now, onChange:() => paint()});
     // The head unit may outlive the engine. Never carry the old successful
     // discovery into the next ignition cycle or treat signal loss as a start.
     function trackShutdown() {
         if (live().switchingOff) {
             recheck = true;
-            lastScan = -Infinity;
+            lastScan = lastReturn = -Infinity;
         }
     }
-    function onSignal() {
+    function onSignal(field) {
         if (stopped) return;
         trackShutdown();
+        monitorReturn();
+        if (field === 'gear' || field === 'speed') return;
         return run(auto.tick());
     }
     function run(p) {
@@ -63,7 +67,7 @@ function createSession(ctx, options) {
     const hold = new CancelHold(ctx, {
         window:() => !stopped && !panic && get('demo') !== 'on' && visible() === true && live().park === true,
         flapWindow:() => auto.ready && auto.plan().running && !c.state.releasePending,
-        quiet:() => refreshing || !!c.state.busy || !!auto.inflight,
+        quiet:() => !!recovery || refreshing || !!c.state.busy || !!auto.inflight,
         fireFlap:() => run(auto.toggle()),
     });
     function refresh(start) {
@@ -92,10 +96,49 @@ function createSession(ctx, options) {
         });
         return run(pending);
     }
+    function parkedForReturn() {
+        const d = live(), plan = auto.plan();
+        return permitted() && saved !== false && auto.linkOn && d.park === true &&
+            d.freshForReturn === true && plan.running && plan.family === 'OPEN';
+    }
+    function cancelReturn() {
+        if (recovery) recovery.cancelled = true;
+        if (c.canRecheck) c.cancelRecheck();
+    }
+    function monitorReturn() {
+        if (recovery && !parkedForReturn()) recovery.cancelled = true;
+        if (c.canRecheck && (!permitted() || !auto.linkOn || live().moving)) cancelReturn();
+    }
+    async function parkedReturn() {
+        const task = recovery = {cancelled:false, opening:false};
+        const eligible = () => !task.cancelled && parkedForReturn();
+        auto.fault = true;
+        try {
+            const result = await c.recheck(eligible);
+            lastReturn = now();
+            if (!eligible() || !result || result.requested !== 'OEM' || !result.accepted ||
+                result.releasePending || !c.real || c.blocked || result.banks.length !== 2 ||
+                !result.banks.every(b => b.accepted === true && b.released === true)) return;
+            // Do not use press('OEM'), which deliberately turns off driveLink.
+            // Only the ordinary programme may issue OPEN, still guarded in P.
+            recheck = false;
+            auto.fault = false;
+            task.opening = true;
+            await auto.tick();
+        } finally {
+            recovery = null;
+            paint();
+        }
+    }
     function check() {
         if (stopped) return;
         signals.poll();
         trackShutdown();
+        monitorReturn();
+        if (!recovery && c.canRecheck && !pending && !refreshing && !c.state.busy &&
+            !auto.active && !auto.inflight && !hold.polling && !hold.learning &&
+            c.link.available && parkedForReturn() && now() - lastReturn >= STARTUP_RETRY_MS)
+            return run(parkedReturn());
         if (permitted() && !pending && !refreshing && (recheck || c.blocked) && !c.state.releasePending &&
             !c.state.busy && !auto.active && !auto.inflight && !auto.fault &&
             c.link && c.link.available && live().ready === true && !hold.polling && !hold.learning) {
@@ -108,6 +151,8 @@ function createSession(ctx, options) {
     }
     function press(action) {
         if (stopped) return Promise.resolve(false);
+        if (action === 'OEM') cancelReturn();
+        if (action !== 'OEM' && (recovery || c.state.releasePending)) return Promise.resolve(false);
         if (action === 'OEM' && c.state.releasePending) {
             const readyAtPress = live().ready === true;
             return run(auto.press('OEM')).then(() => {
@@ -132,11 +177,15 @@ function createSession(ctx, options) {
         v.programmeSaved = saved;
         v.lastRequest = c.state.requested;
         v.canManual = auto.plan().enabled;
-        v.busy = !!(refreshing || auto.inflight || v.busy);
+        v.checkingReturn = !!(recovery && !recovery.opening);
+        v.busy = !!(v.checkingReturn || refreshing || auto.inflight || v.busy);
         v.releasePending = !!c.state.releasePending;
         v.demo = !v.releasePending && !auto.active && !v.busy && !auto.fault &&
             (get('demo') === 'on' || (get('demo') === 'auto' && !v.armedSetting && d.rpm === null));
         v.simulated = v.demo;
+        if (v.checkingReturn) v.note = {text:'양쪽 순정 복귀 확인 중',warn:true};
+        else if (v.releasePending && c.canRecheck)
+            v.note = {text:'순정 복귀 미확인 · P단 정차 시 자동 확인 대기',warn:true};
         if (v.demo) {
             v.driveName = '컴포트';
             v.note = {text:'데모 화면 · 차량 제어 안 함', warn:false};
@@ -162,11 +211,12 @@ function createSession(ctx, options) {
         signals.stop();
         return run(auto.release());
     }
-    function setPanic(on) { panic = !!on; return refresh(false); }
+    function setPanic(on) { panic = !!on; if (panic) cancelReturn(); return refresh(false); }
     hold.start();
     ctx.settings.onChange(k => {
         if (stopped) return;
         saved = savedProgramme(ctx.settings);
+        if (k === 'arm' || k === 'demo' || k === 'driveLink') cancelReturn();
         if (k === 'arm' || k === 'demo') { demoMode = 'OEM'; refresh(false); }
         if (k === 'closeLimit' || k === 'hold') run(auto.tick());
         paint();
@@ -178,6 +228,7 @@ function createSession(ctx, options) {
         c.link.onAvailable(on => {
             if (stopped || !!on === lastLink) return;
             lastLink = !!on;
+            if (recovery) cancelReturn();
             if (permitted() || auto.active || c.state.releasePending) refresh(false);
         });
     })]);

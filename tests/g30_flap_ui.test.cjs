@@ -122,6 +122,7 @@ function test() {
         [{banks:[], accepted:null, running:false}, '시동 신호 대기'],
         [{lastRequest:'CLOSED'}, '응답 미확인'],
         [{releasePending:true, blocked:true}, '순정 복귀 미확인'],
+        [{releasePending:true, checkingReturn:true, busy:true}, '순정 복귀 확인 중'],
         [{banks:[{present:true,released:true},{present:true,released:false}],releasePending:true,blocked:true}, '복귀 미확인'],
         [{banks:[{present:true,released:true},bank(false,null)],accepted:false}, '요청 실패 · 순정 복귀 요청'],
         [{requested:'OEM',banks:[{present:true,released:true},{present:true,released:true}]}, '양쪽 순정 요청 수락'],

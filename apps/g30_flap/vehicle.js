@@ -13,7 +13,9 @@ const validRaw = n => Number.isInteger(n) && n >= 0 && n < 65535;
 function observe(ctx, changed, now) {
     const api = ctx.signals;
     const values = {};
-    let closed = false;
+    let closed = false, off = false;
+    const isOff = power => power === 12 || power === 'FAHRBEREITSCHAFT_BEENDEN' ||
+        power === 5 || power === 'WOHNEN';
     const slots = Object.keys(FIELDS).map(k => {
         const fields = FIELDS[k];
         const slot = { k, fields, proxy:null, online:false, seq:0, next:0, stamp:-Infinity };
@@ -25,7 +27,18 @@ function observe(ctx, changed, now) {
         ++s.seq;
         s.value = event && typeof event === 'object' ? event[s.fields[2]] : undefined;
         s.stamp = now();
-        if (s.online && s.k !== 'gear' && s.k !== 'speed') changed();
+        if (s.k === 'power') {
+            if (isOff(s.value) && !off) {
+                // A quick restart cannot reuse samples from the last drive.
+                for (const k of ['gear','speed','drive','rpm']) {
+                    const prev = values[k];
+                    ++prev.seq;
+                    prev.fresh = false;
+                }
+                off = true;
+            } else if (s.value === 10 || s.value === 'FAHREN') off = false;
+        } else s.fresh = true;
+        if (s.online) changed(s.k);
     }
     function poll(s) {
         const t = now();
@@ -87,10 +100,13 @@ function observe(ctx, changed, now) {
     function snapshot() {
         const raw = read('rpm'), gear = read('gear'), power = read('power');
         const ready = power === 10 || power === 'FAHREN';
+        const speed = read('speed');
         return {
             rpm:validRaw(raw) ? raw / 4 : null, drive:read('drive'), ready,
-            switchingOff:power === 12 || power === 'FAHRBEREITSCHAFT_BEENDEN' || power === 5 || power === 'WOHNEN',
-            park:ready && (gear === 'P' || gear === 1) && read('speed') === 0,
+            switchingOff:isOff(power),
+            freshForReturn:['gear','speed','drive','rpm'].every(k => values[k].fresh === true),
+            moving:ready && values.speed.fresh === true && validRaw(speed) && speed > 0,
+            park:ready && (gear === 'P' || gear === 1) && speed === 0,
         };
     }
     return {

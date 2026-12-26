@@ -121,7 +121,11 @@ class AutoFlap {
         let ok = false;
         try {
             const guard = action === 'OEM' ? undefined : () => !this.forceRelease && this.plan().target === action;
-            const s = await this.c.setMode(action, guard);
+            // Only a previously accepted automatic OPEN followed by an actual
+            // ignition-off event can qualify for a single parked hand-back.
+            const shutdown = release && !retry && this.active && this.sent === 'OPEN' &&
+                this.linkOn && !this.fault && this.live().switchingOff === true;
+            const s = await this.c.setMode(action, guard, shutdown);
             ok = !!s && s.accepted === true && s.requested === action;
         } catch (_) { ok = false; }
         this.inflight = null;

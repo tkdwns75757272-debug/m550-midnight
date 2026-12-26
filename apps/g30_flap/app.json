@@ -2,7 +2,7 @@
   "id": "g30_flap",
   "title": "G30 배기 플랩",
   "description": "G30 M550i의 배기 플랩 두 개에 열기·닫기·순정 복귀를 요청합니다. 상시 열림에서는 에코 프로 계열을 제외하고 열림을 요청합니다. 실제 제어는 기본 꺼짐이며 두 제어기의 응답은 실제 플랩 위치를 보증하지 않습니다.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "vendor": "custom",
   "loggingId": "G30F",
   "iconGlyph": "sliders",

@@ -103,7 +103,7 @@ async function background(options = {}) {
         Object.assign(live,changes);
         return session.check();
     };
-    return {bus,session,check,scans:()=>bus.reads.filter(x=>x[1]==='index').length};
+    return {bus,session,check,cfg,scans:()=>bus.reads.filter(x=>x[1]==='index').length};
 }
 
 async function startup() {
@@ -238,8 +238,164 @@ async function startup() {
     console.log('PASS: no-UI startup, 1s discovery, serial slow responses, paired 5s hold and fault stop.');
 }
 
+async function automaticReturn() {
+    const open = ['0/el/adjust','1/el/adjust'];
+    const oem = ['0/el/release','1/el/release'];
+    const parked = {ready:true,rpm:980,drive:4,park:true,switchingOff:false,freshForReturn:true};
+    const off = {ready:false,rpm:0,park:false,switchingOff:true};
+    async function interrupted(problem='timeout', both=false) {
+        const bg = await background();
+        const {bus,session,check,cfg} = bg;
+        bus.missing = null;
+        await check(100,parked);
+        assert.deepEqual(summary(bus),open);
+        bus.reply = q=>q.op==='release' && (both || q.i===1) ? problem : '';
+        await check(200,off);
+        assert.deepEqual(summary(bus),open.concat(oem));
+        assert(session.view().releasePending);
+        assert.equal(cfg.driveLink,'on');
+        bus.reply = null;
+        return bg;
+    }
+    for (const both of [false,true]) {
+        const {bus,session,check,cfg} = await interrupted('timeout',both);
+        assert.match(cfg.g30Handback,/^stop:/);
+        await check(300,{...parked,freshForReturn:false});
+        await check(400,{...parked,park:false});
+        await check(500,{...parked,drive:7});
+        await check(600,{...parked,rpm:400});
+        assert.deepEqual(summary(bus),open.concat(oem));
+        bus.missing = 1;
+        await check(700,parked);
+        bus.missing = null;
+        await check(1699);
+        assert.deepEqual(summary(bus),open.concat(oem));
+        await check(1700);
+        assert.deepEqual(summary(bus),open.concat(oem,oem,open));
+        assert.equal(cfg.driveLink,'on');
+        assert.equal(cfg.g30Handback,'');
+        assert(!session.view().releasePending);
+        assert(session.view().holding);
+        await check(6699);
+        assert.equal(bus.writes.length,8);
+        await check(6700);
+        assert.equal(bus.writes.length,10);
+        await session.stop();
+    }
+    for (const problem of ['refuse','unsupported','short','wrongEcho','throw']) {
+        const {bus,session,check,cfg} = await interrupted(problem);
+        assert(!cfg.g30Handback.startsWith('stop:'));
+        await check(300,parked);
+        await check(32000);
+        assert.deepEqual(summary(bus),open.concat(oem));
+        assert(session.view().releasePending);
+        await session.stop();
+    }
+    for (const problem of ['refuse','timeout','short','wrongEcho','throw']) {
+        const {bus,session,check,cfg} = await interrupted();
+        bus.reply = q=>q.i===0 && q.op==='release' ? problem : '';
+        await check(300,parked);
+        bus.reply = null;
+        await check(400,off);
+        await check(3400,parked);
+        await check(50000);
+        assert(session.view().releasePending);
+        assert.deepEqual(summary(bus),open.concat(oem,oem));
+        assert.match(cfg.g30Handback,/^manual/);
+        await session.stop();
+        const next = await background(cfg);
+        next.bus.missing = null;
+        await next.check(1,parked);
+        await next.check(10001);
+        assert.deepEqual(next.bus.writes,[]);
+        assert(next.session.view().releasePending);
+        await next.session.press('OEM');
+        assert.deepEqual(summary(next.bus),oem);
+        assert.equal(next.cfg.driveLink,'off');
+        await next.session.stop();
+    }
+    for (const change of [{driveLink:'off'},{demo:'on'},{arm:'off'},{g30Handback:'broken'}]) {
+        const {session,cfg} = await interrupted();
+        await session.stop();
+        const next = await background({...cfg,...change});
+        next.bus.missing = null;
+        await next.check(100,parked);
+        await next.check(15000);
+        assert.deepEqual(next.bus.writes,[]);
+        await next.session.stop();
+    }
+    {
+        const {bus,session,check} = await interrupted();
+        bus.index = [15,26,32]; // supported, but not the recorded configuration
+        await check(300,parked);
+        await check(6000);
+        assert.deepEqual(summary(bus),open.concat(oem));
+        assert(session.view().releasePending);
+        await session.stop();
+    }
+    {
+        const {session,cfg} = await interrupted();
+        await session.stop();
+        const next = await background(cfg);
+        next.bus.missing = null;
+        await next.check(100,parked);
+        assert.deepEqual(summary(next.bus),oem.concat(open));
+        assert(next.session.view().holding);
+        await next.session.stop();
+    }
+    {
+        const {bus,session,check} = await interrupted();
+        await check(300,{...parked,park:false,moving:true});
+        await check(1500,{...parked,moving:false});
+        assert.deepEqual(summary(bus),open.concat(oem));
+        assert(session.view().releasePending);
+        await session.stop();
+    }
+    {
+        // A rollback after an adjustment failure is never a shutdown ticket.
+        const {bus,session,check,cfg} = await background();
+        bus.missing = null;
+        bus.reply = q=>q.i===1 ? 'timeout' : '';
+        await check(100,parked);
+        assert(session.view().releasePending);
+        assert.equal(cfg.g30Handback,'manual');
+        bus.reply = null;
+        const before = summary(bus);
+        await check(200,off);
+        await check(300,parked);
+        assert.deepEqual(summary(bus),before);
+        await session.stop();
+    }
+    for (const event of ['shift','manual','disconnect','eco','panic','stop']) {
+        const {bus,session,check} = await interrupted();
+        let resume,entered;
+        const gate = new Promise(r=>{resume=r;});
+        const start = new Promise(r=>{entered=r;});
+        bus.reply = q=>{if (q.op==='release' && q.i===1) { entered(); return gate; }};
+        const pending = check(300,parked);
+        await start;
+        assert(session.view().checkingReturn);
+        let other;
+        if (event==='shift') await check(400,{park:false});
+        if (event==='manual') other = session.press('OEM');
+        if (event==='disconnect') bus.diag.emit('available',false);
+        if (event==='eco') await check(400,{drive:7});
+        if (event==='panic') other = session.setPanic(true);
+        if (event==='stop') other = session.stop();
+        resume();
+        await pending;
+        await other;
+        await check(5600,parked);
+        assert.deepEqual(summary(bus).filter(x=>x.endsWith('adjust')),open);
+        if (event==='manual') assert.equal(session.view().selected,'OEM');
+        await session.stop();
+    }
+    console.log('PASS: one parked OEM recovery, both acknowledgements, restart lock, manual override and interrupted responses.');
+}
+
 async function run() {
     await startup();
+    await automaticReturn();
     for (const config of [{arm:'off'},{enabled:false}]) {
         const {c,bus}=setup(config);
         await c.start(); await c.refresh();

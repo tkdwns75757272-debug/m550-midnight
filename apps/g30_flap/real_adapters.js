@@ -42,6 +42,7 @@ class Pair {
         const req = requests[path][mode];
         try {
             const r = await link.sendTo(ident.units[i].addr, req.sid, req.data);
+            if (r && r.noReply === true) return {ok:false,noReply:true};
             if (!matches(ident, link) || !r) return {ok:false};
             // Positive echo includes the existing identifier and control type.
             // The two adjustment directions share that type. No position claim.
@@ -85,6 +86,7 @@ class Pair {
                 r = await this._request(link, ident, i, path, 'OEM');
             }
             rows[i].released = r.ok;
+            if (r.noReply) rows[i].noReply = true;
             if (!rollback) rows[i].accepted = r.ok;
             this.held[i] = r.ok ? null : path;
             if (!r.ok) complete = false;

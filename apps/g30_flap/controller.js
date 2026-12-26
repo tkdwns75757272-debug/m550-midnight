@@ -5,6 +5,8 @@ const {DiagLink} = require('./diaglink');
 const {matches, banks} = require('./adapters');
 const {Pair} = require('./real_adapters');
 
+const {Handback} = require('./handback');
+
 const MODES = ['OEM','OPEN','CLOSED'];
 
 class Controller {
@@ -13,6 +15,7 @@ class Controller {
         this.enabled = options && options.enabled || (() => true);
         this.link = new DiagLink(ctx.signals, ctx.log);
         this.pair = new Pair();
+        this.handback = new Handback(ctx.settings, this.pair);
         this.ident = null;
         this.generation = 0;
         this.pending = 0;
@@ -23,6 +26,7 @@ class Controller {
             // are reused. No old positive reply is allowed across that gap.
             this.generation++;
             this.pair.invalidate();
+            if (this.pair.releasePending && !this.handback.record) this.handback.lock();
             this.ident = null;
             this.state = this._blank();
         });
@@ -65,6 +69,7 @@ class Controller {
                 this.state.accepted = false;
                 this.state.error = this.pair.releasePending ? 'release' : 'link';
             } finally {
+                if (this.pair.releasePending && !this.handback.record) this.handback.lock();
                 this.pending--;
                 this.state.busy = this.pending > 0;
             }
@@ -93,8 +98,56 @@ class Controller {
         });
     }
 
-    setMode(mode, stillAllowed) {
-        if (mode === 'OEM') this.generation++;
+    get canRecheck() { return !!this.handback.ticket && this.pair.releasePending; }
+    cancelRecheck() {
+        if (this.handback.ticket) this.handback.lock();
+    }
+
+    // A read may be repeated when one unit isn't ready. The paired OEM write
+    // can be attempted only once, after durably converting the ticket to a lock.
+    recheck(eligible) {
+        const ticket = this.handback.ticket;
+        const epoch = this.link.epoch, generation = this.generation;
+        const allowed = () => this.armedSetting && this.link.available &&
+            this.link.epoch === epoch && this.generation === generation && eligible();
+        return this._serial(async () => {
+            if (!ticket || !this.canRecheck || this.handback.ticket !== ticket || !allowed()) return;
+            const current = () => allowed() && this.handback.ticket === ticket;
+            const next = await this.link.identifyDme(current);
+            if (!current()) return;
+            this.ident = next;
+            this.state = this._blank();
+            if (!matches(next,this.link)) return;
+            if (next.sgbdIndex !== ticket.index ||
+                !ticket.paths.every((path,i) => next.units[i][path])) {
+                this.cancelRecheck();
+                return;
+            }
+            if (!this.handback.lock() || !allowed()) return;
+            // Request hand-back on both original paths, including the bank
+            // which may already have replied before shutdown. Never adjust here.
+            this.pair.held = ticket.paths.slice();
+            const result = this.state = this._blank();
+            const ok = await this.pair.run(this.link, next, 'OEM', result.banks, allowed);
+            if (!ok || !allowed() || !matches(next,this.link) ||
+                !result.banks.every(b => b.accepted === true && b.released === true) ||
+                !this.handback.clear()) {
+                this.pair.releasePending = true;
+                this.state = this._blank();
+                this.state.accepted = false;
+                return;
+            }
+            result.releasePending = false;
+            result.accepted = true;
+            result.error = null;
+        });
+    }
+
+    setMode(mode, stillAllowed, shutdown) {
+        if (mode === 'OEM') {
+            this.generation++;
+            this.cancelRecheck();
+        }
         const serial = this.generation;
         const ready = this.real && !this.blocked;
         return this._serial(async () => {
@@ -117,7 +170,15 @@ class Controller {
                 result.error = result.releasePending ? 'release' : 'blocked';
                 return;
             }
-            const ok = await this.pair.run(this.link, ident, mode, result.banks, allowed);
+            const ending = shutdown === true && oem && ready && allowed() &&
+                this.pair.held.every(Boolean) && this.ctx.settings.get('driveLink') !== 'off';
+            const paths = ending ? this.pair.held.slice() : null;
+            if (ending) this.handback.lock();
+            let ok = await this.pair.run(this.link, ident, mode, result.banks, allowed);
+            if (ending && !ok && this.pair.releasePending && allowed() &&
+                result.banks.some(b => b.noReply) &&
+                result.banks.every(b => b.released === true || b.noReply === true))
+                this.handback.remember(ident.sgbdIndex, paths);
             if (!matches(ident, this.link)) {
                 this.pair.invalidate();
                 this.state = this._blank();
@@ -126,6 +187,7 @@ class Controller {
                 this.state.error = this.pair.releasePending ? 'release' : 'link';
                 return;
             }
+            if (oem && ok && !this.handback.clear()) ok = false;
             result.releasePending = this.pair.releasePending;
             result.accepted = ok === true && result.banks.every(b => b.accepted === true);
             result.error = result.accepted ? null : result.releasePending ? 'release' :

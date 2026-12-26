@@ -56,6 +56,7 @@ function bankState(v, b) {
 }
 
 function message(v, states) {
+    if (v.checkingReturn) return ['순정 복귀 확인 중', 'warn'];
     if (v.releasePending) return ['순정 복귀 미확인', 'warn'];
     if (demo(v)) return ['데모 · 차량 전송 안 함', 'sim'];
     if (disabled(v)) return ['실제 제어 꺼짐', 'idle'];
