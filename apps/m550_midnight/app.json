@@ -1,10 +1,10 @@
 {
   "id": "m550_midnight",
   "title": "M550i Midnight",
-  "description": "M550i twin instruments. Park-only welcome followed by live dials and passive telemetry. Independent panel, no HUD changes.",
+  "description": "Compact twin gauges in a vacant ID7 map slot, plus native iDrive instruments. No full panel or HUD output. Off until confirmed in Park.",
   "vendor": "custom",
   "loggingId": "M55N",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "autostart": true,
   "shared": [
     "cluster_render_client.js"
@@ -62,53 +62,64 @@
         [
           "text",
           "STATUS",
-          "Checking signals"
+          "신호 확인 중"
         ],
         [
           "button",
           "PREVIEW",
-          "Preview in P"
+          "P단 계기판 미리보기"
+        ],
+        [
+          "button",
+          "CENTER",
+          "중앙 화면 계기판"
         ],
         [
           "button",
           "ENABLE",
-          "Enable welcome + dials"
+          "겹침 없음 확인 후 자동 표시"
         ],
         [
           "button",
           "STOP",
-          "Stop and disable"
+          "표시 중지 및 자동 실행 끄기"
         ]
       ]
+    },
+    {
+      "name": "DETAIL",
+      "kind": "canvas",
+      "title": "M550i Midnight",
+      "graphic": "DETAIL_GFX"
     }
   ],
   "settings": [
     {
       "key": "look",
-      "label": "Dial colour",
+      "label": "계기판 색상",
       "type": "choice",
       "default": "auto",
       "options": [
         [
           "auto",
-          "Drive mode"
+          "주행 모드 연동"
         ],
         [
           "backdrop",
-          "Sport"
+          "스포츠"
         ],
         [
           "comfort",
-          "Ice"
+          "아이스"
         ],
         [
           "night",
-          "Amber"
+          "앰버"
         ]
       ]
     }
   ],
   "config": {
-    "target": "panel"
+    "target": "map"
   }
 }

@@ -15,12 +15,13 @@ module.exports = function create(ctx, options) {
     const opts = options || {};
     const now = opts.now || (() => process.uptime()*1000);
     const get = key => ctx.settings.get(key);
-    const enabled = () => get('twinV2')===true;
+    const enabled = () => get('mapConfirmed21')===true;
     const gear = createGear();
     const sub = Object.create(null);
     const alive = k => !!sub[k] && sub[k].available===true && !sub[k].error;
     const linked = () => alive(STATE) && alive(BOX) && alive(SPEED);
     const warn = e => ctx.log.warn('Midnight ' + (e && e.message || e));
+    let detail=false, detailTimer=null, previewOK=false;
     let closed=false, stopped=false, session=null, timer=null, tel=null;
     let power=null, armed=false, spent=false, neverReady=true, wasLinked=false;
     let stamp=-Infinity, raw=null, seq=0, nextPoll=0, lastPoll=0;
@@ -43,6 +44,7 @@ module.exports = function create(ctx, options) {
         timer=null;
         ++seq;
         if (old && old.panel) old.panel.close();
+        if (old && !old.live) previewOK=s==='Preview complete';
         if (s) status(s);
     }
     function fail(e) { warn(e); finish('Stopped - display unavailable'); }
@@ -64,7 +66,7 @@ module.exports = function create(ctx, options) {
         const token=++lastPoll, gen=seq;
         try {
             s.proxy.getValue('statusCarSpeed2',220).then(function(v) {
-                if (closed || !session || seq!==gen || lastPoll!==token || !alive(SPEED) || now()-t>210) return;
+                if (closed || (!session && !detail) || seq!==gen || lastPoll!==token || !alive(SPEED) || now()-t>210) return;
                 speed(v,t);
                 check();
             }).catch(()=>{});
@@ -90,7 +92,7 @@ module.exports = function create(ctx, options) {
             const g=gear.read(t);
             if (raw!==0 && fresh(t) || (g.stage && !g.park)) {
                 a.intro=false;
-                if (!a.live || !a.startedParked) return finish('Requires P at start');
+                return finish('Requires P at start');
             }
             if (!park(t)) a.stable=null;
             return;
@@ -98,6 +100,7 @@ module.exports = function create(ctx, options) {
         const m=mode(t);
         if (m==='off') return finish('Stopped - stale or missing signal');
         if (!a.live && m!=='park') return finish('Preview ended');
+        if (gear.read(t).stage==='R') return finish('Reverse - stopped');
         // During P -> D the two event groups may arrive on separate ticks.
         // Withdraw the intro on the first loss of Park, without waiting for the second event.
         if (m!=='park') {
@@ -105,10 +108,7 @@ module.exports = function create(ctx, options) {
             a.panel.interrupt(m==='yield');
         }
         if (m==='yield') {
-            // R can last for minutes. Give the selectors their own settling
-            // interval on its exit, independent of the duration of reversing.
-            if (gear.read(t).stage==='R') a.hold=null;
-            else if (a.hold===null) a.hold=t;
+            if (a.hold===null) a.hold=t;
             else if (t-a.hold>600) return finish('Stopped - check gear signal');
         } else a.hold=null;
     }
@@ -138,19 +138,19 @@ module.exports = function create(ctx, options) {
             }
             if (t>=a.until) return finish('No READY, P or fresh speed');
             const p=park(t);
-            if (!p && !(a.startedParked && a.live && !a.save && mode(t)==='live')) return;
+            if (!p) { if (a.startedParked) finish('Requires P at start'); return; }
             if (p && a.stable===null) { a.stable=t; a.startedParked=true; }
             if (p && t-a.stable<350) return;
-            if (!tel) tel=makeTelemetry(ctx,now,()=>!!(session && session.panel));
-            tel.reset();
-            status('Waiting for panel');
+            ensureTelemetry();
+            if (!detail) tel.reset();
+            status('Checking map slot');
             a.panel=(opts.panel || makePanel)({
                 mode:()=>session===a?mode(now()):'off',
                 now:now, live:a.live, intro:a.intro && p,
                 data:sample, get:get, status:status, warn:warn,
                 presented:()=>{
-                    if (a.save && session===a && park(now())) {
-                        ctx.settings.set('twinV2',true);
+                    if (a.save && session===a && previewOK && park(now())) {
+                        ctx.settings.set('mapConfirmed21',true);
                         a.save=false;
                         stopped=false;
                     }
@@ -176,6 +176,7 @@ module.exports = function create(ctx, options) {
         const n=conditionOf(v && v.statusConditionVehicle), old=power;
         power=n;
         if (n!==10) {
+            previewOK=false;
             if (session) finish('Waiting for READY');
             if (n===12 || n===undefined || old===10) { gear.clear();clearSpeed(); }
             if (n===1 || n===2 || n===3 || n===5) {
@@ -214,35 +215,57 @@ module.exports = function create(ctx, options) {
         if (closed || key!=='look') return;
         status(session && !park(now())?'Colour saved for next start':'Colour saved');
     });
+    function ensureTelemetry() {
+        if (!tel) tel=makeTelemetry(ctx,now,()=>detail||!!(session && session.panel));
+    }
+    function setDetail(on) {
+        if (detail===on || closed) return;
+        detail=on;
+        if (detailTimer) clearInterval(detailTimer);
+        detailTimer=null;
+        if (!detail) return;
+        if (session && !session.live) finish('Preview ended');
+        ensureTelemetry();
+        if (!session) tel.reset();
+        function refresh() {
+            if (!detail || closed || (session && session.panel)) return;
+            try { poll(now()); tel.poll(); } catch (e) { warn(e); clearSpeed(); }
+        }
+        refresh();
+        if (!opts.manualClock) detailTimer=setInterval(refresh,100);
+    }
+    function readDetail() {
+        if (closed || !detail || !tel || power!==10 || !linked() || !fresh(now())) return null;
+        const g=gear.read(now());
+        if (!g.label || g.stage==='R' || (g.park && raw!==0)) return null;
+        return sample();
+    }
     function shutdown() {
         if (closed) return;
-        closed=true;reporter=null;gear.clear();clearSpeed();finish();
+        setDetail(false);closed=true;reporter=null;gear.clear();clearSpeed();finish();
     }
     if (ctx.app && ctx.app.on) ctx.app.on('shutdown',shutdown);
     return {
+        setDetail:setDetail, readDetail:readDetail,
+        leavePreview() { if (session && !session.live) finish('Preview ended'); },
         observe(fn) { reporter=fn;status(message); },
         preview() {
             if (session && session.live) return status('Disable live mode to preview');
-            if (!session) start(false,true);
+            if (!session) { previewOK=false; start(false,true); }
         },
         enable() {
             if (closed || (session && session.live)) return;
             if (power!==10 || !gear.read(now()).park) return status('Enable only in READY and P');
             if (fresh(now()) && raw!==0) return status('Enable only at rest');
-            if (session && session.panel && park(now())) {
-                // Start a live session without playing the preview a second time.
-                finish();
-                ctx.settings.set('twinV2',true); stopped=false;start(true,false);
-            } else {
-                if (session) finish();
-                start(true,!enabled());
-                if (session) session.save=true;
-            }
+            if (session || !previewOK) return status('Finish preview in P first');
+            if (!park(now())) return status('Needs confirmed P');
+            start(true,false);
+            if (session) session.save=true;
         },
         stop() {
-            stopped=true;
+            stopped=true;previewOK=false;
             finish('Disabled - original display');
-            ctx.settings.set('twinV2',false);
+            ctx.settings.set('mapConfirmed21',false);
         },
         tick:tick, shutdown:shutdown
     };
