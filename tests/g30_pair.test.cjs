@@ -327,6 +327,9 @@ async function automaticReturn() {
         bus.reply = q=>q.i===0 && q.op==='release' ? problem : '';
         await check(300,parked);
         assert.equal(session.view().banks[0].released,false);
+        assert(session.view().note.text.includes('재시동 후 순정 복귀 실패'));
+        const issue = {refuse:'refused',timeout:'timeout',short:'response',wrongEcho:'response',throw:'call'};
+        assert.equal(session.view().banks[0].returnIssue,issue[problem]);
         assert.equal(session.view().banks[1].released,true);
         if (problem==='timeout') assert(session.view().banks[0].noReply);
         if (problem==='refuse') assert(session.view().banks[0].refused);
@@ -549,6 +552,7 @@ async function run() {
         assert.equal(c.view().releasePending,true);
         assert.equal((await c.setMode('OEM')).accepted,false);
         assert.deepEqual(summary(bus),['0/el/adjust','1/ger/adjust','0/el/release']);
+        assert.equal(c.view().banks[1].returnIssue,'path');
         bus.alt[1]=true;
         assert.equal((await c.setMode('OEM')).accepted,true);
         assert.equal(summary(bus).pop(),'1/ger/release');

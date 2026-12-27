@@ -143,6 +143,19 @@ function test() {
         {present:true,released:false,noReply:true},{present:true,released:false,refused:true}
     ]}).lines;
     assert(failed.includes('응답 없음') && failed.includes('수락 실패'));
+    for (const [returnIssue,detail] of Object.entries({
+        busy:'진단 통신 사용 중', transport:'통신 요청 거절', call:'통신 호출 오류',
+        response:'응답 형식 오류', path:'기존 제어 방식 미확인', link:'연결 미확인',
+        pending:'최종 응답 미확인', timeout:'응답 없음', refused:'제어기 거부'
+    })) {
+        const row = {present:true,released:false,returnIssue};
+        const view = {banks:[row,row],releasePending:true,blocked:true};
+        const lines = frame(view).lines;
+        assert.strictEqual(lines.filter(x=>x===detail).length,2,detail);
+        assert(lines.includes('자동 제어 중지') && lines.includes('순정 복귀 미확인'));
+        assert(!frame({...view,comm:'NONE'}).lines.includes(detail));
+        assert(!frame({...view,waitingReturn:true}).lines.includes(detail));
+    }
     const settings = {schema:spec.settings, get:k => spec.settings.find((s) => s.key === k).default,
         display:k => { const s=spec.settings.find((a)=>a.key===k); return (s.options||[]).find((a)=>a[0]===s.default)[1]; }};
     const sheet = listSheet(settings, null, {version:spec.version});

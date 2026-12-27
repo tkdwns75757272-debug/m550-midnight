@@ -195,10 +195,15 @@ function createSession(ctx, options) {
                 !d.park || !d.freshForReturn ? 'P단 정차 신호 대기' : '제어기 두 대 확인 대기';
             v.note = {text:'순정 복귀 미확인 · ' + text,warn:true};
         } else if (v.releasePending) {
-            const text = v.error === 'storage' ? '설정 저장 미확인' :
+            const rows = v.banks || [];
+            const reason = v.error === 'storage' ? '설정 저장 미확인' :
                 v.error === 'conditions' ? '자동 재개 중지 · 신호 확인' :
-                !c.link.available ? '차량 연결 미확인' : '다시 전송하지 않음';
-            v.note = {text:text + ' · 연결 확인 후 순정을 누르세요',warn:true};
+                !c.link.available ? '차량 연결 미확인' :
+                v.restartReturn ? '재시동 후 순정 복귀 실패' :
+                rows.some(b => b.conflict) ? '명령값 불일치 후 복귀 실패' :
+                rows.some(b => b.rollback) ? '제어 중단 후 복귀 실패' :
+                rows.some(b => b.released === false) ? '순정 복귀 실패' : '순정 복귀 미확인';
+            v.note = {text:reason + ' · 반복 중지 · 연결 확인 후 순정 선택',warn:true};
         }
         if (v.demo) {
             v.driveName = '컴포트';

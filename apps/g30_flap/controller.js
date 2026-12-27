@@ -130,6 +130,7 @@ class Controller {
             // which may already have replied before shutdown. Never adjust here.
             this.pair.held = ticket.paths.slice();
             const result = this.state = this._blank();
+            result.restartReturn = true;
             this.returning = true;
             const ok = await this.pair.run(this.link, next, 'OEM', result.banks, allowed);
             const currentLink = matches(next,this.link);

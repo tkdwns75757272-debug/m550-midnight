@@ -108,7 +108,13 @@ function statusMark(cv, G, x, y, color, state) {
     }
 }
 
-function bank(cv, G, t, i, x, y, w, h, b, state, colors) {
+const returnDetails = {
+    busy:'진단 통신 사용 중', transport:'통신 요청 거절', call:'통신 호출 오류',
+    response:'응답 형식 오류', path:'기존 제어 방식 미확인', link:'연결 미확인',
+    pending:'최종 응답 미확인', timeout:'응답 없음', refused:'제어기 거부'
+};
+
+function bank(cv, G, t, v, i, x, y, w, h, b, state, colors) {
     const cy = Math.round(y + h / 2), col = colors[state[1]];
     cv.card(x, y, w, h, 16, [[0, t.panelTop], [1, t.panelBottom]]);
     cv.strokeRoundRect(x, y, w, h, 16, 1.5, t.panelEdge);
@@ -119,7 +125,10 @@ function bank(cv, G, t, i, x, y, w, h, b, state, colors) {
     text(cv, state[0], tx, cy + 11, 37, col, tw);
     const pct = b && b.commandedPct;
     const valid = state[1] === 'ok' && Number.isFinite(pct) && pct >= 0 && pct <= 100;
-    text(cv, '명령값  ' + (valid ? Math.round(pct) + '%' : '–'), tx, cy + 52, 24, colors.muted, tw);
+    const detail = !v.busy && !v.waitingReturn && v.comm === 'OK' && v.releasePending &&
+        b && b.present && b.released === false && returnDetails[b.returnIssue];
+    text(cv, detail || '명령값  ' + (valid ? Math.round(pct) + '%' : '–'), tx, cy + 52, 24,
+        detail ? t.text : colors.muted, tw);
 }
 
 function draw(cv, G, t, v, acts) {
@@ -154,8 +163,8 @@ function draw(cv, G, t, v, acts) {
     const repeat = v.holdSeconds > 0 && !sim && !disabled(v) && !v.blocked && v.real && v.comm === 'OK' && v.holding && !v.releasePending;
     text(cv, repeat ? v.holdSeconds + '초마다 재요청' : '재요청 ' + (v.holdSeconds ? '대기' : '꺼짐'), 1556, G.TOP + 45, 24, muted, 275, 'right');
 
-    bank(cv, G, t, 0, 40, top, 504, height, banks[0], states[0], colors);
-    bank(cv, G, t, 1, 1056, top, 504, height, banks[1], states[1], colors);
+    bank(cv, G, t, v, 0, 40, top, 504, height, banks[0], states[0], colors);
+    bank(cv, G, t, v, 1, 1056, top, 504, height, banks[1], states[1], colors);
     const title = v.checkingReturn ? '순정 복귀 요청' : v.waitingReturn ? '자동 확인 대기' :
         v.releasePending ? '자동 제어 중지' : disabled(v) ? '제어 대기' : REQUEST[v.requested] || '요청 대기';
     text(cv, title, 800, cy - 19, 51, t.text, 486, 'center');

@@ -38,19 +38,21 @@ class Pair {
     }
 
     async _request(link, ident, i, path, mode) {
-        if (!matches(ident, link) || !ident.units[i][path]) return {ok:false};
+        if (!matches(ident, link)) return {ok:false,issue:'link'};
+        if (!ident.units[i][path]) return {ok:false,issue:'path'};
         const req = requests[path][mode];
         try {
             const r = await link.sendTo(ident.units[i].addr, req.sid, req.data);
             if (r && r.noReply === true) return {ok:false,noReply:true};
-            if (!matches(ident, link) || !r) return {ok:false};
+            if (!matches(ident, link)) return {ok:false,issue:'link'};
+            if (!r) return {ok:false,issue:'response'};
             // Positive echo includes the existing identifier and control type.
             // The two adjustment directions share that type. No position claim.
             const ok = r.ok === true && r.sid === req.sid + 0x40 && !!r.data &&
                 req.data.slice(0,3).every((b,k) => r.data[k] === b);
-            return {ok:ok, refused:!r.ok && Number.isInteger(r.nrc) && r.nrc !== 0x78,
+            return {ok:ok, issue:ok ? null : r.issue || 'response', refused:!r.ok && Number.isInteger(r.nrc) && r.nrc !== 0x78,
                 unsupported:r.ok === false && r.nrc === 0x31};
-        } catch (_) { return {ok:false}; }
+        } catch (_) { return {ok:false,issue:'call'}; }
     }
 
     async _drive(link, ident, i, mode, allowed) {
@@ -86,6 +88,10 @@ class Pair {
                 r = await this._request(link, ident, i, path, 'OEM');
             }
             rows[i].released = r.ok;
+            if (!r.ok) {
+                rows[i].returnIssue = r.noReply ? 'timeout' : r.refused ? 'refused' : r.issue;
+                rows[i].rollback = rollback;
+            }
             if (r.noReply) rows[i].noReply = true;
             if (r.refused) rows[i].refused = true;
             if (!rollback) rows[i].accepted = r.ok;

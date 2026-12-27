@@ -49,21 +49,29 @@ class DiagLink {
     // after the await, including the link generation and the payload shape.
     // No autonomous busy retries of a command after the user has cancelled.
     async _request(addr, sid, data, timeout) {
-        if (!this.available || (addr !== DME && addr !== DME2)) return {ok:false};
+        if (!this.available || (addr !== DME && addr !== DME2)) return {ok:false,issue:'link'};
         const epoch = this.epoch;
         const matches = replyTo(sid, data);
         try {
             const r = await this.diag.physical(addr, sid, data, timeout, matches,
                 {maxRetries:0, hardTimeoutMs:timeout, callTimeoutMs:timeout});
             if (r === null) return {ok:false,noReply:true};
-            if (!this.available || this.epoch !== epoch || !r || !r.length ||
-                !Array.from(r).every(b => Number.isInteger(b) && b >= 0 && b < 256) || !matches(r))
-                return {ok:false};
+            if (!this.available || this.epoch !== epoch) return {ok:false,issue:'link'};
+            if (!r || !r.length || !Array.from(r).every(b => Number.isInteger(b) && b >= 0 && b < 256) ||
+                !matches(r)) return {ok:false,issue:'response'};
             if (r[0] === 0x7F)
-                return {ok:false, nrc:r.length === 3 ? r[2] : null};
-            if (r[0] !== sid + 0x40) return {ok:false};
+                return r.length !== 3 ? {ok:false,issue:'response'} :
+                    {ok:false, nrc:r[2],issue:r[2] === 0x78 ? 'pending' : 'refused'};
+            if (r[0] !== sid + 0x40) return {ok:false,issue:'response'};
             return {ok:true, sid:r[0], data:Array.from(r).slice(1)};
-        } catch (_) { return {ok:false}; }
+        } catch (err) {
+            // Only expose fixed categories. Never show raw transport text or
+            // turn exceptions into no-reply tickets for automatic hand-back.
+            const msg = err && typeof err.message === 'string' ? err.message : '';
+            const issue = /^transport refused: /i.test(msg) ?
+                (/TEMPORARILY_NOT_ACCEPTED|BUSY/i.test(msg) ? 'busy' : 'transport') : 'call';
+            return {ok:false,issue};
+        }
     }
 
     async readDid(did, timeoutMs, addr) {
