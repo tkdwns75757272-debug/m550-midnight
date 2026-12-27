@@ -33,12 +33,20 @@ function createSession(ctx, options) {
     let saved = savedProgramme(ctx.settings);
     let visible = () => false, paint = () => {}, timer = null, pending = null;
     let demoMode = 'OEM', lastLink = null;
+    let parkEpoch = 0;
     const permitted = () => !stopped && !panic && get('arm') === 'on' && ['off','auto'].indexOf(get('demo')) >= 0;
     const Controller = opt.Controller || require('./controller').Controller;
     const CancelHold = opt.CancelHold || require('./cancel_hold').CancelHold;
-    const c = new Controller(ctx, {enabled:permitted});
+    const c = new Controller(ctx, {enabled:permitted, retryWindow});
     const signals = (opt.observe || observe)(ctx, onSignal, now);
     const live = () => signals.snapshot();
+    // A deferred hand-back cannot outlive this uninterrupted parked window.
+    // Immediate OEM hand-back remains available outside it as before.
+    function retryWindow() {
+        const d = live();
+        return permitted() && !refreshing && !recheck && !recovery && d.ready === true &&
+            !d.switchingOff && d.park === true && !d.moving && d.freshForReturn === true ? parkEpoch : null;
+    }
     const enabled = () => permitted() && !refreshing && !recheck && !!(c.link && c.link.available) &&
         (!recovery || (recovery.opening && !recovery.cancelled && live().park === true));
     const auto = new AutoFlap({controller:c, get, set, live, enabled, now, onChange:() => paint()});
@@ -106,6 +114,7 @@ function createSession(ctx, options) {
         if (c.canRecheck) c.cancelRecheck();
     }
     function monitorReturn() {
+        if (retryWindow() === null) parkEpoch++;
         if (recovery && !parkedForReturn()) recovery.cancelled = true;
         if (c.canRecheck && (!permitted() || !auto.linkOn || live().moving)) cancelReturn();
     }
@@ -151,6 +160,8 @@ function createSession(ctx, options) {
     }
     function press(action) {
         if (stopped) return Promise.resolve(false);
+        if (c.state.retryingReturn && action !== 'OEM') return Promise.resolve(false);
+        if (action === 'OEM') parkEpoch++;
         if (action === 'OEM') cancelReturn();
         if (action !== 'OEM' && (recovery || c.state.releasePending)) return Promise.resolve(false);
         if (action === 'OEM' && c.state.releasePending) {
@@ -178,7 +189,8 @@ function createSession(ctx, options) {
         v.lastRequest = c.state.requested;
         v.canManual = auto.plan().enabled;
         v.releasePending = !!c.state.releasePending;
-        v.checkingReturn = v.releasePending && c.returning === true;
+        v.checkingReturn = (v.releasePending && c.returning === true) || c.state.retryingReturn === true;
+        if (v.checkingReturn) v.holding = false;
         v.waitingReturn = v.releasePending && !v.checkingReturn && !!c.canRecheck;
         v.busy = !!(recovery || refreshing || auto.inflight || v.busy);
         v.demo = !v.releasePending && !auto.active && !v.busy && !auto.fault &&

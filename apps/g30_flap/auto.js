@@ -39,6 +39,7 @@ class AutoFlap {
         this.resumeAt = null;
         this.lastAt = -Infinity;
         this.fault = false;
+        this.failedStage = null;
         this.active = false;
         this.forceRelease = false;
         this.retry = false;
@@ -128,7 +129,9 @@ class AutoFlap {
             this.nextAt = this.holdMs ? this.lastAt + this.holdMs : Infinity;
             if (!retry && this.sent === target && this.now() < this.nextAt) return;
         }
-        const action = release ? 'OEM' : target;
+        let action = release ? 'OEM' : target;
+        const repeat = this.active && this.sent === action && !retry;
+        this.failedStage = null;
         this.inflight = action;
         const t = this.now();
         let ok = false;
@@ -147,6 +150,23 @@ class AutoFlap {
                 () => this.linkOn && !this.fault && (ending || this.live().switchingOff === true) : null;
             const s = await this.c.setMode(action, guard, shutdown);
             ok = !!s && s.accepted === true && s.requested === action;
+            // During a hold the live inputs may change before the pair
+            // completes. Count a fully acknowledged rollback as the requested
+            // release only. Preserve the normal signal-stability delay.
+            if (!ok && repeat && action === 'OPEN' && this.linkOn && this.forceRelease && !this.retry &&
+                s && s.real && !s.releasePending && s.error === 'rejected' && s.banks.length === 2 &&
+                s.banks.every(b => b.rollback && b.released === true && !b.driveIssue && !b.conflict)) {
+                this.forceRelease = false;
+                action = 'OEM';
+                ok = true;
+            }
+            if (!ok && action !== 'OEM' && s) {
+                this.failedStage = action === 'CLOSED' ? '닫기' : repeat ? '열림 유지' : '첫 열림';
+                // Signal changes during rollback can queue a duplicate release.
+                // Keep an explicit user OEM request, never start a second auto batch.
+                if (!this.retry && (s.releasePending || (s.banks || []).some(b => b.rollback)))
+                    this.forceRelease = false;
+            }
         } catch (_) { ok = false; }
         this.inflight = null;
         this.active = ok && action !== 'OEM';
@@ -180,6 +200,7 @@ class AutoFlap {
         else if (this.active) text = '한 번 전송 · 반복 안 함';
         else text = '요청 대기';
         return { requested:this.paused ? 'OEM' : p.target, selected:this.selected(), holdSeconds:this.holdMs / 1000,
+            failedStage:this.fault ? this.failedStage : null,
             running:p.running, holding, note:{text, warn}, driveName:modeName(this.live().drive) };
     }
 }

@@ -18,6 +18,17 @@ function knownTwin(index) {
     return typeof index === 'string' && TWIN.indexOf(index) !== -1;
 }
 
+// Keep the actual synchronous *transport verdict* separate from exceptions
+// containing similar words, negative ECU replies, and unanswered requests.
+const NOT_ACCEPTED = new Error('Temporary diagnostic transport refusal');
+class FlapDiag extends Diag {
+    _check(verdict) {
+        if (verdict === 'APP_REQUEST_TEMPORARILY_NOT_ACCEPTED' ||
+            verdict === 'TEMPORARILY_NOT_ACCEPTED' || verdict === 'BUSY') throw NOT_ACCEPTED;
+        return super._check(verdict);
+    }
+}
+
 class DiagLink {
     constructor(signals, log) {
         this.signals = signals;
@@ -31,7 +42,7 @@ class DiagLink {
     onAvailable(fn) { this._onAvailable.push(fn); }
 
     async init() {
-        this.diag = await new Diag(this.signals, this.log).init();
+        this.diag = await new FlapDiag(this.signals, this.log).init();
         this.diag.quiet = true;
         this.available = this.diag.available === true;
         this.diag.on('available', on => {
@@ -67,20 +78,20 @@ class DiagLink {
         } catch (err) {
             // Only expose fixed categories. Never show raw transport text or
             // turn exceptions into no-reply tickets for automatic hand-back.
+            if (err === NOT_ACCEPTED) return {ok:false,issue:'busy',notAccepted:true};
             const msg = err && typeof err.message === 'string' ? err.message : '';
-            const issue = /^transport refused: /i.test(msg) ?
-                (/TEMPORARILY_NOT_ACCEPTED|BUSY/i.test(msg) ? 'busy' : 'transport') : 'call';
+            const issue = /^transport refused: /i.test(msg) ? 'transport' : 'call';
             return {ok:false,issue};
         }
     }
 
     async readDid(did, timeoutMs, addr) {
         const r = await this._request(addr || DME, 0x22, did, timeoutMs || 2000);
-        if (!r.ok || r.data.length <= did.length) return {ok:false};
+        if (!r.ok || r.data.length <= did.length) return {ok:false,busy:r.issue === 'busy'};
         return {ok:true, data:r.data.slice(did.length)};
     }
 
-    async identifyDme(allowed) {
+    async identifyDme(allowed, deferBusy) {
         const epoch = this.epoch;
         const current = () => this.available && this.epoch === epoch && (!allowed || allowed());
         const missing = {present:false, twin:false, units:[]};
@@ -93,12 +104,12 @@ class DiagLink {
         for (const addr of [DME, DME2]) {
             if (!current()) return missing;
             const asw = await this.readDid(DID_ASW_EL_AGK, 1500, addr);
-            if (!current()) return missing;
+            if (!current() || (deferBusy && asw.busy)) return missing;
             const el = asw.ok && asw.data.length === 2;
             const asg = el ? null : await this.readDid(DID_ASG_EL_AGK, 1500, addr);
-            if (!current()) return missing;
+            if (!current() || (deferBusy && asg && asg.busy)) return missing;
             const ger = await this.readDid(DID_ASW_GER_EL_AGK, 1500, addr);
-            if (!current()) return missing;
+            if (!current() || (deferBusy && ger.busy)) return missing;
             units.push({addr:addr, el:!!(el || (asg && asg.ok)), ger:ger.ok && ger.data.length === 2});
         }
         return {present:units.every(u => u.el || u.ger), twin:true, sgbdIndex:index, units:units, epoch:epoch};

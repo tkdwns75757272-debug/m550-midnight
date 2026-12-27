@@ -25,6 +25,9 @@ const requests = {
     ger:{OPEN:GER.open, CLOSED:GER.closed, OEM:GER.oem}
 };
 
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const issue = r => r.noReply ? 'timeout' : r.refused ? 'refused' : r.issue;
+
 // A held path is remembered even after an ambiguous timeout. An explicit
 // refusal of a previously unused path is different from a lost response.
 class Pair {
@@ -51,15 +54,19 @@ class Pair {
             const ok = r.ok === true && r.sid === req.sid + 0x40 && !!r.data &&
                 req.data.slice(0,3).every((b,k) => r.data[k] === b);
             return {ok:ok, issue:ok ? null : r.issue || 'response', refused:!r.ok && Number.isInteger(r.nrc) && r.nrc !== 0x78,
+                notAccepted:r.ok === false && r.issue === 'busy' && r.notAccepted === true && r.nrc === undefined,
                 unsupported:r.ok === false && r.nrc === 0x31};
         } catch (_) { return {ok:false,issue:'call'}; }
     }
 
-    async _drive(link, ident, i, mode, allowed) {
+    async _drive(link, ident, i, mode, allowed, row) {
         const u = ident.units[i];
         const held = this.held[i];
         const path = held || (u.el ? 'el' : 'ger');
-        if (!u[path] || !allowed()) return false;
+        if (!u[path] || !allowed()) {
+            row.driveIssue = u[path] ? 'conditions' : 'path';
+            return false;
+        }
         this.held[i] = path;
         let r = await this._request(link, ident, i, path, mode);
         if (!held && r.refused) {
@@ -72,11 +79,24 @@ class Pair {
                 if (r.refused) this.held[i] = null;
             }
         }
+        if (!r.ok) row.driveIssue = issue(r);
         return r.ok;
     }
 
-    async _release(link, ident, rows, rollback) {
-        let complete = true;
+    async _release(link, ident, rows, rollback, canRetry) {
+        const results = [];
+        const record = (i, path, r) => {
+            results[i] = r;
+            const row = rows[i];
+            row.released = r.ok;
+            row.rollback = rollback;
+            if (!r.ok) row.returnIssue = issue(r);
+            else delete row.returnIssue;
+            if (r.noReply) row.noReply = true;
+            if (r.refused) row.refused = true;
+            if (!rollback) row.accepted = r.ok;
+            this.held[i] = r.ok ? null : path;
+        };
         for (let i=0; i<2; i++) {
             const held = this.held[i];
             if (rollback && !held) continue;
@@ -87,32 +107,39 @@ class Pair {
                 path = 'ger';
                 r = await this._request(link, ident, i, path, 'OEM');
             }
-            rows[i].released = r.ok;
-            if (!r.ok) {
-                rows[i].returnIssue = r.noReply ? 'timeout' : r.refused ? 'refused' : r.issue;
-                rows[i].rollback = rollback;
-            }
-            if (r.noReply) rows[i].noReply = true;
-            if (r.refused) rows[i].refused = true;
-            if (!rollback) rows[i].accepted = r.ok;
-            this.held[i] = r.ok ? null : path;
-            if (!r.ok) complete = false;
+            record(i, path, r);
         }
+        // Both initial hand-backs get a turn before any wait. Retry only OEM,
+        // only on the same path that the transport explicitly did not take.
+        // Never leave a listener attached across the gap between attempts.
+        const pending = () => results.some(r => r.notAccepted) &&
+            results.every(r => r.ok || r.notAccepted) && matches(ident, link) && canRetry && canRetry();
+        for (const ms of [1000, 2000]) {
+            if (!pending()) break;
+            await wait(ms);
+            for (let i=0; i<2; i++) {
+                if (!results[i] || !results[i].notAccepted || !pending()) continue;
+                const path = this.held[i];
+                if (!path || !ident.units[i][path]) break;
+                record(i, path, await this._request(link, ident, i, path, 'OEM'));
+            }
+        }
+        const complete = results.every(r => r.ok);
         this.releasePending = !complete;
         return complete;
     }
 
-    async run(link, ident, mode, rows, allowed) {
+    async run(link, ident, mode, rows, allowed, canRetry) {
         if (!matches(ident, link)) return false;
-        if (mode === 'OEM') return this._release(link, ident, rows, false);
+        if (mode === 'OEM') return this._release(link, ident, rows, false, canRetry);
         if (this.releasePending || (mode !== 'OPEN' && mode !== 'CLOSED')) return false;
         for (let i=0; i<2; i++) {
             if (!allowed()) break;
-            rows[i].accepted = await this._drive(link, ident, i, mode, allowed);
+            rows[i].accepted = await this._drive(link, ident, i, mode, allowed, rows[i]);
             if (!rows[i].accepted) break;
         }
         if (!rows.every(b => b.accepted === true) || !allowed()) {
-            await this._release(link, ident, rows, true);
+            await this._release(link, ident, rows, true, canRetry);
             return false;
         }
         // Use the same read-only field from each supported bank, never
@@ -128,7 +155,7 @@ class Pair {
         const opposite = mode === 'OPEN' ? PCT_CLOSE : PCT_OPEN;
         for (const row of rows) row.conflict = row.commandedPct === opposite;
         if (rows.some(r => r.conflict) || !allowed()) {
-            await this._release(link, ident, rows, true);
+            await this._release(link, ident, rows, true, canRetry);
             return false;
         }
         return true;

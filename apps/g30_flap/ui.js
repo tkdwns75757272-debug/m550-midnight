@@ -49,7 +49,7 @@ function bankState(v, b) {
         return ['복귀 미확인', 'warn'];
     }
     if (b && b.conflict) return ['명령값 불일치', 'warn'];
-    if (b && b.present && b.released === true && (v.releasePending || !previous(v))) {
+    if (b && b.present && b.released === true && (v.releasePending || b.rollback || !previous(v))) {
         return ['순정 요청 수락', 'oem'];
     }
     if (v.blocked || v.releasePending) return ['제어 차단', 'warn'];
@@ -70,6 +70,8 @@ function message(v, states) {
     if (v.comm === 'ERROR') return ['차량 통신 오류', 'warn'];
     if (v.comm !== 'OK') return ['차량 연결 없음', 'warn'];
     if (v.busy) return ['응답 확인 중', 'idle'];
+    if (states.every(s => s[1] === 'oem') && v.banks.every(b => b.rollback))
+        return ['양쪽 순정 요청 수락', 'oem'];
     if (v.blocked) return ['실제 제어가 차단됨', 'warn'];
     if (!v.real) return ['제어기 연결 미확인', 'warn'];
     if (previous(v)) return ['응답 미확인', 'idle'];
@@ -108,11 +110,22 @@ function statusMark(cv, G, x, y, color, state) {
     }
 }
 
-const returnDetails = {
+const details = {
     busy:'진단 통신 사용 중', transport:'통신 요청 거절', call:'통신 호출 오류',
     response:'응답 형식 오류', path:'기존 제어 방식 미확인', link:'연결 미확인',
-    pending:'최종 응답 미확인', timeout:'응답 없음', refused:'제어기 거부'
+    pending:'최종 응답 미확인', timeout:'응답 없음', refused:'제어기 거부', conditions:'조건 변경'
 };
+
+function interrupted(v) {
+    if (!v.failedStage || v.busy || !v.real || v.comm !== 'OK' || v.error === 'storage' ||
+        !v.banks || v.banks.some(b => b.conflict)) return '';
+    const bank = v.banks.findIndex(b => b.driveIssue);
+    if (bank < 0 && !v.banks.some(b => b.rollback)) return '';
+    const cause = bank < 0 ? '조건 변경' :
+        'DME ' + (bank + 1) + ' ' + (details[v.banks[bank].driveIssue] || '요청 실패');
+    return v.failedStage + ' 중단 · ' + cause +
+        (v.releasePending ? ' · 복귀 미확인 · 연결 확인 후 순정 선택' : ' · 반복 중지');
+}
 
 function bank(cv, G, t, v, i, x, y, w, h, b, state, colors) {
     const cy = Math.round(y + h / 2), col = colors[state[1]];
@@ -126,7 +139,7 @@ function bank(cv, G, t, v, i, x, y, w, h, b, state, colors) {
     const pct = b && b.commandedPct;
     const valid = state[1] === 'ok' && Number.isFinite(pct) && pct >= 0 && pct <= 100;
     const detail = !v.busy && !v.waitingReturn && v.comm === 'OK' && v.releasePending &&
-        b && b.present && b.released === false && returnDetails[b.returnIssue];
+        b && b.present && b.released === false && details[b.returnIssue];
     text(cv, detail || '명령값  ' + (valid ? Math.round(pct) + '%' : '–'), tx, cy + 52, 24,
         detail ? t.text : colors.muted, tw);
 }
@@ -161,12 +174,14 @@ function draw(cv, G, t, v, acts) {
     text(cv, engine, 1228, G.TOP + 45, 24, muted, 315, 'right');
     cv.fillRect(1256, G.TOP + 21, 1.5, 31, t.tick);
     const repeat = v.holdSeconds > 0 && !sim && !disabled(v) && !v.blocked && v.real && v.comm === 'OK' && v.holding && !v.releasePending;
-    text(cv, repeat ? v.holdSeconds + '초마다 재요청' : '재요청 ' + (v.holdSeconds ? '대기' : '꺼짐'), 1556, G.TOP + 45, 24, muted, 275, 'right');
+    const halted = !v.waitingReturn && !v.checkingReturn && (v.releasePending || !!v.failedStage);
+    text(cv, halted ? '재요청 중지' : repeat ? v.holdSeconds + '초마다 재요청' :
+        '재요청 ' + (v.holdSeconds ? '대기' : '꺼짐'), 1556, G.TOP + 45, 24, muted, 275, 'right');
 
     bank(cv, G, t, v, 0, 40, top, 504, height, banks[0], states[0], colors);
     bank(cv, G, t, v, 1, 1056, top, 504, height, banks[1], states[1], colors);
     const title = v.checkingReturn ? '순정 복귀 요청' : v.waitingReturn ? '자동 확인 대기' :
-        v.releasePending ? '자동 제어 중지' : disabled(v) ? '제어 대기' : REQUEST[v.requested] || '요청 대기';
+        halted ? '자동 제어 중지' : disabled(v) ? '제어 대기' : REQUEST[v.requested] || '요청 대기';
     text(cv, title, 800, cy - 19, 51, t.text, 486, 'center');
     text(cv, msg[0], 800, cy + 27, 29, colors[msg[1]], 482, 'center');
     text(cv, '실제 플랩 위치는 확인할 수 없습니다', 800, cy + 68, 22, muted, 484, 'center');
@@ -177,11 +192,11 @@ function draw(cv, G, t, v, acts) {
     let hint = note.text;
     if (!hint || hint === v.driveName) hint = follow ? '에코 프로에서는 순정 제어를 요청합니다' : '버튼으로 제어 방식을 선택하세요';
     if (v.releasePending && !note.warn) hint = '순정 제어로 돌아갔는지 확인되지 않았습니다';
-    else if (v.error && !note.warn && !sim) hint = '제어 오류 · 차량 연결과 설정을 확인하세요';
+    else if (v.error && !note.warn && !sim && msg[1] !== 'oem') hint = '제어 오류 · 차량 연결과 설정을 확인하세요';
     else if (disabled(v) && !note.warn) hint = '설정에서 실제 제어와 데모를 선택할 수 있습니다';
     else if (repeat && !note.warn && hint.indexOf('재전송') !== -1) hint = follow ? '에코 프로에서는 순정 제어를 요청합니다' : '수동 제어 · 주행 모드 연동 꺼짐';
-    const warn = v.releasePending || note.warn || (v.error && !sim);
-    text(cv, hint, 44, band + 47, 23, warn ? t.warn : muted, 724);
+    const warn = v.releasePending || note.warn || (v.error && !sim && msg[1] !== 'oem');
+    text(cv, interrupted(v) || hint, 44, band + 47, 23, warn ? t.warn : muted, 724);
     cv.fillRect(799, band + 21, 1.5, 32, t.panelEdge);
     const wheel = v.wheel || {};
     text(cv, wheel.text || '캔슬 길게 누르기 꺼짐', 1556, band + 47, 23,

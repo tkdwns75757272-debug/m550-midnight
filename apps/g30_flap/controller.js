@@ -13,6 +13,7 @@ class Controller {
     constructor(ctx, options) {
         this.ctx = ctx;
         this.enabled = options && options.enabled || (() => true);
+        this.retryWindow = options && options.retryWindow || (() => null);
         this.link = new DiagLink(ctx.signals, ctx.log);
         this.pair = new Pair();
         this.handback = new Handback(ctx.settings, this.pair);
@@ -92,7 +93,7 @@ class Controller {
             } else {
                 if (!this.link.diag) await this.link.init();
                 const next = this.link.available ?
-                    await this.link.identifyDme(() => this.armedSetting) : null;
+                    await this.link.identifyDme(() => this.armedSetting, !this.pair.releasePending) : null;
                 if (this.armedSetting) this.ident = next;
                 if (!this.armedSetting || !this._canReturn()) this.pair.invalidate();
             }
@@ -115,7 +116,7 @@ class Controller {
         return this._serial(async () => {
             if (!ticket || !this.canRecheck || this.handback.ticket !== ticket || !allowed()) return;
             const current = () => allowed() && this.handback.ticket === ticket;
-            const next = await this.link.identifyDme(current);
+            const next = await this.link.identifyDme(current, true);
             if (!current()) return;
             this.ident = next;
             this.state = this._blank();
@@ -184,7 +185,24 @@ class Controller {
             const paths = ending ? this.pair.held.slice() : null;
             if (ending) this.handback.lock();
             this.returning = oem;
-            let ok = await this.pair.run(this.link, ident, mode, result.banks, allowed);
+            // Persist the manual lock before sleeping. A restart during a
+            // delayed rollback must not look like a clean start. The separate
+            // one-shot ignition recovery in recheck() never gets this option.
+            const window = this.retryWindow();
+            let locked = false;
+            const canRetry = () => {
+                if (ending || window === null || window !== this.retryWindow() ||
+                    serial !== this.generation || !this.armedSetting || this.ident !== ident ||
+                    !this._canReturn()) return false;
+                if (!locked) {
+                    if (!this.handback.record && !this.handback.lock()) return false;
+                    locked = true;
+                    this.returning = result.retryingReturn = true;
+                }
+                return true;
+            };
+            let ok = await this.pair.run(this.link, ident, mode, result.banks, allowed, canRetry);
+            result.retryingReturn = false;
             if (ending && !ok && this.pair.releasePending && allowed() && shutdown() &&
                 result.banks.some(b => b.noReply) &&
                 result.banks.every(b => b.released === true || b.noReply === true))
@@ -197,7 +215,9 @@ class Controller {
                 this.state.error = this.pair.releasePending ? 'release' : 'link';
                 return;
             }
-            const saveFailed = oem && ok && !this.handback.clear();
+            const returned = oem ? ok : locked && !this.pair.releasePending &&
+                this.pair.held.every(p => !p) && result.banks.every(b => !b.rollback || b.released === true);
+            const saveFailed = returned && !this.handback.clear();
             if (saveFailed) ok = false;
             result.releasePending = this.pair.releasePending;
             result.accepted = ok === true && result.banks.every(b => b.accepted === true);
