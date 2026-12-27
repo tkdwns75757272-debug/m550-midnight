@@ -39,10 +39,15 @@ function bankState(v, b) {
     if (disabled(v)) return ['제어 꺼짐', 'idle'];
     if (v.comm === 'ERROR') return ['통신 오류', 'warn'];
     if (v.comm !== 'OK') return ['연결 없음', 'warn'];
+    if (v.waitingReturn) return ['확인 대기', 'idle'];
     if (v.busy) return ['응답 대기 중', 'idle'];
     // A failed paired adjustment may have already returned one or both
     // banks to OEM control. Never keep the original green check in that case.
-    if (b && b.present && b.released === false) return ['복귀 미확인', 'warn'];
+    if (b && b.present && b.released === false) {
+        if (b.noReply) return ['응답 없음', 'warn'];
+        if (b.refused) return ['수락 실패', 'warn'];
+        return ['복귀 미확인', 'warn'];
+    }
     if (b && b.conflict) return ['명령값 불일치', 'warn'];
     if (b && b.present && b.released === true && (v.releasePending || !previous(v))) {
         return ['순정 요청 수락', 'oem'];
@@ -57,6 +62,8 @@ function bankState(v, b) {
 
 function message(v, states) {
     if (v.checkingReturn) return ['순정 복귀 확인 중', 'warn'];
+    if (v.releasePending && (v.error === 'storage' || v.error === 'conditions'))
+        return ['자동 재개 중지', 'warn'];
     if (v.releasePending) return ['순정 복귀 미확인', 'warn'];
     if (demo(v)) return ['데모 · 차량 전송 안 함', 'sim'];
     if (disabled(v)) return ['실제 제어 꺼짐', 'idle'];
@@ -149,7 +156,8 @@ function draw(cv, G, t, v, acts) {
 
     bank(cv, G, t, 0, 40, top, 504, height, banks[0], states[0], colors);
     bank(cv, G, t, 1, 1056, top, 504, height, banks[1], states[1], colors);
-    const title = v.releasePending ? '순정 복귀 요청' : disabled(v) ? '제어 대기' : REQUEST[v.requested] || '요청 대기';
+    const title = v.checkingReturn ? '순정 복귀 요청' : v.waitingReturn ? '자동 확인 대기' :
+        v.releasePending ? '자동 제어 중지' : disabled(v) ? '제어 대기' : REQUEST[v.requested] || '요청 대기';
     text(cv, title, 800, cy - 19, 51, t.text, 486, 'center');
     text(cv, msg[0], 800, cy + 27, 29, colors[msg[1]], 482, 'center');
     text(cv, '실제 플랩 위치는 확인할 수 없습니다', 800, cy + 68, 22, muted, 484, 'center');

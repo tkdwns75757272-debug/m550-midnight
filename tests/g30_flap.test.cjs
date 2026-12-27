@@ -53,7 +53,21 @@ async function policy() {
     await b.step(1); await b.a.press('OPEN'); assert.deepEqual(b.sent,[]);
     await b.step(1,{ready:true}); await b.step(14999); assert.equal(b.sent.length,1);
     await b.step(1); await b.step(0,{rpm:400}); await b.step(0,{rpm:900});
-    assert.deepEqual(b.sent,['OPEN','OPEN','OEM','OPEN']);
+    assert.deepEqual(b.sent,['OPEN','OPEN','OEM']);
+    await b.step(4999);assert.equal(b.sent.length,3);
+    await b.step(1);assert.deepEqual(b.sent,['OPEN','OPEN','OEM','OPEN']);
+    for (const bad of [{rpm:null},{ready:false},{drive:null}]) {
+        const flutter = bench();
+        await flutter.step(0);
+        for(let i=0;i<6;i++) {
+            await flutter.step(1000,bad);
+            await flutter.step(100,{ready:true,rpm:910,drive:4});
+        }
+        assert.deepEqual(flutter.sent,['OPEN','OEM']);
+        assert(flutter.a.view().note.text.includes('신호 안정 대기'));
+        await flutter.step(4999);assert.equal(flutter.sent.length,2);
+        await flutter.step(1);assert.deepEqual(flutter.sent,['OPEN','OEM','OPEN']);
+    }
     b.cfg.hold='off'; await b.step(150000); assert.equal(b.sent.length,4); assert(!b.a.view().holding);
     await b.a.toggle(); assert.equal(b.cfg.driveLink,'off'); assert.equal(b.sent[4],'OEM');
     const restarted = bench(b.cfg); await restarted.step(1); assert.deepEqual(restarted.sent,[]);
@@ -124,6 +138,9 @@ async function telemetry() {
     bus.emit('speed',1);assert(!s.snapshot().park && s.snapshot().moving);
     bus.emit('power',12);bus.emit('power',10);
     assert(!s.snapshot().freshForReturn && !s.snapshot().moving);
+    assert.strictEqual(s.snapshot().rpm,null);
+    assert.strictEqual(s.snapshot().drive,null);
+    assert(!s.snapshot().park);
     bus.proxy('power').available(false);assert(!s.snapshot().switchingOff);s.stop();
 }
 async function session() {

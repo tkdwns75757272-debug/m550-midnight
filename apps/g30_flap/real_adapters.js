@@ -87,6 +87,7 @@ class Pair {
             }
             rows[i].released = r.ok;
             if (r.noReply) rows[i].noReply = true;
+            if (r.refused) rows[i].refused = true;
             if (!rollback) rows[i].accepted = r.ok;
             this.held[i] = r.ok ? null : path;
             if (!r.ok) complete = false;

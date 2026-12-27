@@ -34,6 +34,9 @@ function observe(ctx, changed, now) {
                     const prev = values[k];
                     ++prev.seq;
                     prev.fresh = false;
+                    prev.value = undefined;
+                    prev.stamp = -Infinity;
+                    prev.next = 0;
                 }
                 off = true;
             } else if (s.value === 10 || s.value === 'FAHREN') off = false;

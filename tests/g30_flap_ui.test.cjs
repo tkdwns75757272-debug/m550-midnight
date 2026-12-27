@@ -133,6 +133,16 @@ function test() {
         assert(q.lines.includes(phrase), phrase);
         assert(!q.lines.includes('양쪽 요청 수락'), phrase);
     }
+    const wait = {releasePending:true,waitingReturn:true,blocked:true};
+    const reading = frame({...wait,busy:true}).lines;
+    assert.deepStrictEqual(reading,frame(wait).lines);
+    assert(reading.includes('자동 확인 대기'));
+    assert(!reading.includes('순정 복귀 요청'));
+    assert(!reading.includes('순정 복귀 확인 중'));
+    const failed = frame({releasePending:true,banks:[
+        {present:true,released:false,noReply:true},{present:true,released:false,refused:true}
+    ]}).lines;
+    assert(failed.includes('응답 없음') && failed.includes('수락 실패'));
     const settings = {schema:spec.settings, get:k => spec.settings.find((s) => s.key === k).default,
         display:k => { const s=spec.settings.find((a)=>a.key===k); return (s.options||[]).find((a)=>a[0]===s.default)[1]; }};
     const sheet = listSheet(settings, null, {version:spec.version});

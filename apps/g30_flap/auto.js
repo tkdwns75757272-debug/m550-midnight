@@ -2,6 +2,8 @@
 
 // The only persistent choice is the automatic programme. Manual OPEN and
 // CLOSED are intentionally scoped to one uninterrupted engine session.
+// On transient signal loss hand back immediately. Only re-opening waits.
+const STABLE_MS = 5000;
 const NAMES = [null, '스포츠', '스포츠 플러스', '스포츠 인디비주얼', '컴포트', '컴포트 플러스',
     '컴포트 인디비주얼', '에코 프로', '에코 프로 플러스', '에코 프로 인디비주얼', '어댑티브'];
 const MODES = {
@@ -34,6 +36,7 @@ class AutoFlap {
         this.manual = 'OEM';
         this.sent = 'OEM';
         this.nextAt = Infinity;
+        this.resumeAt = null;
         this.lastAt = -Infinity;
         this.fault = false;
         this.active = false;
@@ -58,7 +61,7 @@ class AutoFlap {
         const family = flapFor(d.drive);
         const running = d.ready === true && Number.isFinite(d.rpm) && d.rpm > 400;
         const enabled = this.ready && running && family === 'OPEN';
-        const target = !enabled ? 'OEM' : this.linkOn ? 'OPEN' :
+        const target = !enabled || (this.linkOn && this.resumeAt !== null) ? 'OEM' : this.linkOn ? 'OPEN' :
             this.manual === 'CLOSED' && d.rpm >= this.limit ? 'OEM' : this.manual;
         return { target, enabled, running, family, rpm:d.rpm };
     }
@@ -86,7 +89,17 @@ class AutoFlap {
         return this.tick();
     }
     tick() {
-        const p = this.plan();
+        let p = this.plan();
+        const before = this.resumeAt;
+        if (!this.linkOn || this.live().switchingOff === true) this.resumeAt = null;
+        else if ((this.active || this.inflight === 'OPEN' || before !== null) && (!p.running || !p.family)) {
+            this.resumeAt = Infinity;
+        } else if (before !== null) {
+            if (!p.enabled) this.resumeAt = Infinity;
+            else if (before === Infinity) this.resumeAt = this.now() + STABLE_MS;
+            else if (this.now() >= before) this.resumeAt = null;
+        }
+        if (before !== this.resumeAt) p = this.plan();
         if (!p.enabled) { this.manual = 'OEM'; this.paused = false; }
         if (p.target === 'OEM' && this.inflight !== 'OEM' && (this.active || this.inflight)) this.forceRelease = true;
         this.dirty = true;
@@ -123,8 +136,15 @@ class AutoFlap {
             const guard = action === 'OEM' ? undefined : () => !this.forceRelease && this.plan().target === action;
             // Only a previously accepted automatic OPEN followed by an actual
             // ignition-off event can qualify for a single parked hand-back.
+            const d = this.live();
+            // A parked zero-RPM sample may arrive before the shutdown event.
+            // It is never proof of ignition off. Require the actual event by
+            // the time the hand-back completes, with the programme still on.
+            const ending = d.switchingOff === true;
+            const parkedZero = d.park === true && d.ready === true && d.rpm === 0 && p.family === 'OPEN';
             const shutdown = release && !retry && this.active && this.sent === 'OPEN' &&
-                this.linkOn && !this.fault && this.live().switchingOff === true;
+                this.linkOn && !this.fault && (ending || parkedZero) ?
+                () => this.linkOn && !this.fault && (ending || this.live().switchingOff === true) : null;
             const s = await this.c.setMode(action, guard, shutdown);
             ok = !!s && s.accepted === true && s.requested === action;
         } catch (_) { ok = false; }
@@ -153,6 +173,7 @@ class AutoFlap {
         else if (!p.family) text = '주행 모드 신호 대기 · 제어 중지';
         else if (p.family === 'OEM') text = '에코 프로 · 순정 제어';
         else if (!this.ready) { text = '제어기 두 대 확인 대기'; warn = true; }
+        else if (this.resumeAt !== null && this.linkOn) text = '신호 안정 대기 · 5초';
         else if (this.paused) text = '닫기 일시 중지 · 순정 제어';
         else if (holding) text = '양쪽 요청 수락 · ' + this.holdMs / 1000 + '초 간격 재전송';
         else if (p.target === 'OEM') text = '순정 제어';

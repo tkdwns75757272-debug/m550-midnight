@@ -257,6 +257,33 @@ async function automaticReturn() {
         bus.reply = null;
         return bg;
     }
+    // RPM can reach zero before the explicit off event. Only the latter is
+    // evidence of shutdown, and only while the same parked return is pending.
+    for (const powerOff of [true,false]) {
+        const {bus,session,check,cfg} = await background();
+        bus.missing = null;
+        await check(100,parked);
+        let entered,resume;
+        const start = new Promise(r=>{entered=r;});
+        const gate = new Promise(r=>{resume=r;});
+        bus.reply = q=>{if(q.i===1 && q.op==='release'){entered();return gate;}};
+        const pending = check(200,{rpm:0});
+        await start;
+        const later = check(300,powerOff ? off : {rpm:0});
+        resume('timeout');
+        await Promise.all([pending,later]);
+        assert.equal(cfg.g30Handback.startsWith('stop:'),powerOff);
+        bus.reply = null;
+        await check(400,parked);
+        if(powerOff) {
+            assert.deepEqual(summary(bus),open.concat(oem,oem,open));
+            assert(session.view().holding);
+        } else {
+            assert.deepEqual(summary(bus),open.concat(oem));
+            assert(session.view().releasePending);
+        }
+        await session.stop();
+    }
     for (const both of [false,true]) {
         const {bus,session,check,cfg} = await interrupted('timeout',both);
         assert.match(cfg.g30Handback,/^stop:/);
@@ -266,7 +293,11 @@ async function automaticReturn() {
         await check(600,{...parked,rpm:400});
         assert.deepEqual(summary(bus),open.concat(oem));
         bus.missing = 1;
-        await check(700,parked);
+        const beforeRead = check(700,parked);
+        assert.equal(session.view().checkingReturn,false);
+        assert.equal(session.view().waitingReturn,true);
+        await beforeRead;
+        assert.equal(session.view().waitingReturn,true);
         bus.missing = null;
         await check(1699);
         assert.deepEqual(summary(bus),open.concat(oem));
@@ -295,9 +326,16 @@ async function automaticReturn() {
         const {bus,session,check,cfg} = await interrupted();
         bus.reply = q=>q.i===0 && q.op==='release' ? problem : '';
         await check(300,parked);
+        assert.equal(session.view().banks[0].released,false);
+        assert.equal(session.view().banks[1].released,true);
+        if (problem==='timeout') assert(session.view().banks[0].noReply);
+        if (problem==='refuse') assert(session.view().banks[0].refused);
+        const afterFailure = bus.writes.length;
+        for(let t=301;t<10301;t+=100)await check(t,parked);
+        assert.equal(bus.writes.length,afterFailure);
         bus.reply = null;
-        await check(400,off);
-        await check(3400,parked);
+        await check(10400,off);
+        await check(13400,parked);
         await check(50000);
         assert(session.view().releasePending);
         assert.deepEqual(summary(bus),open.concat(oem,oem));

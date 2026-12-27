@@ -19,6 +19,7 @@ class Controller {
         this.ident = null;
         this.generation = 0;
         this.pending = 0;
+        this.returning = false;
         this.queue = Promise.resolve();
         this.state = this._blank();
         this.link.onAvailable(() => {
@@ -70,6 +71,7 @@ class Controller {
                 this.state.error = this.pair.releasePending ? 'release' : 'link';
             } finally {
                 if (this.pair.releasePending && !this.handback.record) this.handback.lock();
+                this.returning = false;
                 this.pending--;
                 this.state.busy = this.pending > 0;
             }
@@ -128,12 +130,18 @@ class Controller {
             // which may already have replied before shutdown. Never adjust here.
             this.pair.held = ticket.paths.slice();
             const result = this.state = this._blank();
+            this.returning = true;
             const ok = await this.pair.run(this.link, next, 'OEM', result.banks, allowed);
-            if (!ok || !allowed() || !matches(next,this.link) ||
-                !result.banks.every(b => b.accepted === true && b.released === true) ||
-                !this.handback.clear()) {
+            const currentLink = matches(next,this.link);
+            const accepted = ok && result.banks.every(b => b.accepted === true && b.released === true);
+            const problem = !currentLink ? 'link' : !accepted ? 'release' :
+                !allowed() ? 'conditions' : !this.handback.clear() ? 'storage' : null;
+            if (problem) {
                 this.pair.releasePending = true;
-                this.state = this._blank();
+                // Keep per-bank evidence only for the current connection.
+                this.state = currentLink ? result : this._blank();
+                this.state.releasePending = true;
+                this.state.error = problem;
                 this.state.accepted = false;
                 return;
             }
@@ -170,12 +178,13 @@ class Controller {
                 result.error = result.releasePending ? 'release' : 'blocked';
                 return;
             }
-            const ending = shutdown === true && oem && ready && allowed() &&
+            const ending = typeof shutdown === 'function' && oem && ready && allowed() &&
                 this.pair.held.every(Boolean) && this.ctx.settings.get('driveLink') !== 'off';
             const paths = ending ? this.pair.held.slice() : null;
             if (ending) this.handback.lock();
+            this.returning = oem;
             let ok = await this.pair.run(this.link, ident, mode, result.banks, allowed);
-            if (ending && !ok && this.pair.releasePending && allowed() &&
+            if (ending && !ok && this.pair.releasePending && allowed() && shutdown() &&
                 result.banks.some(b => b.noReply) &&
                 result.banks.every(b => b.released === true || b.noReply === true))
                 this.handback.remember(ident.sgbdIndex, paths);
@@ -187,10 +196,11 @@ class Controller {
                 this.state.error = this.pair.releasePending ? 'release' : 'link';
                 return;
             }
-            if (oem && ok && !this.handback.clear()) ok = false;
+            const saveFailed = oem && ok && !this.handback.clear();
+            if (saveFailed) ok = false;
             result.releasePending = this.pair.releasePending;
             result.accepted = ok === true && result.banks.every(b => b.accepted === true);
-            result.error = result.accepted ? null : result.releasePending ? 'release' :
+            result.error = result.accepted ? null : saveFailed ? 'storage' : result.releasePending ? 'release' :
                 result.banks.some(b => b.conflict) ? 'conflict' : 'rejected';
         });
     }
