@@ -37,7 +37,7 @@ function createSession(ctx, options) {
     const permitted = () => !stopped && !panic && get('arm') === 'on' && ['off','auto'].indexOf(get('demo')) >= 0;
     const Controller = opt.Controller || require('./controller').Controller;
     const CancelHold = opt.CancelHold || require('./cancel_hold').CancelHold;
-    const c = new Controller(ctx, {enabled:permitted, retryWindow});
+    const c = new Controller(ctx, {enabled:permitted, retryWindow, now, monitor});
     const signals = (opt.observe || observe)(ctx, onSignal, now);
     const live = () => signals.snapshot();
     // A deferred hand-back cannot outlive this uninterrupted parked window.
@@ -50,10 +50,17 @@ function createSession(ctx, options) {
     const enabled = () => permitted() && !refreshing && !recheck && !!(c.link && c.link.available) &&
         (!recovery || (recovery.opening && !recovery.cancelled && live().park === true));
     const auto = new AutoFlap({controller:c, get, set, live, enabled, now, onChange:() => paint()});
+    function monitor(idle) {
+        return parkedForReturn() && get('driveLink') === 'on' && !refreshing && !auto.forceRelease &&
+            !auto.retry && auto.resumeAt === null && !hold.learning &&
+            (!idle || (!recovery && auto.active && !auto.fault && !auto.inflight && auto.sent === 'OPEN'));
+    }
     // The head unit may outlive the engine. Never carry the old successful
     // discovery into the next ignition cycle or treat signal loss as a start.
     function trackShutdown() {
         if (live().switchingOff) {
+            if (c.network) cancelReturn();
+            if (!c.state.busy && !auto.inflight) c.usedRecovery = false;
             recheck = true;
             lastScan = lastReturn = -Infinity;
         }
@@ -84,8 +91,8 @@ function createSession(ctx, options) {
     }
     const hold = new CancelHold(ctx, {
         window:() => !stopped && !panic && get('demo') !== 'on' && visible() === true && live().park === true,
-        flapWindow:() => auto.ready && auto.plan().running && !c.state.releasePending,
-        quiet:() => !!recovery || refreshing || !!c.state.busy || !!auto.inflight,
+        flapWindow:() => !c.network && auto.ready && auto.plan().running && !c.state.releasePending,
+        quiet:() => !!c.network || !!recovery || refreshing || !!c.state.busy || !!auto.inflight,
         fireFlap:() => run(auto.toggle()),
     });
     function refresh(start) {
@@ -116,7 +123,7 @@ function createSession(ctx, options) {
     }
     function parkedForReturn() {
         const d = live(), plan = auto.plan();
-        return permitted() && saved !== false && auto.linkOn && d.park === true &&
+        return permitted() && saved !== false && auto.linkOn && d.park === true && !d.moving && !d.switchingOff &&
             d.freshForReturn === true && plan.running && plan.family === 'OPEN';
     }
     function cancelReturn() {
@@ -125,25 +132,32 @@ function createSession(ctx, options) {
     }
     function monitorReturn() {
         if (retryWindow() === null) parkEpoch++;
+        if (c.network && !monitor(false)) cancelReturn();
         if (recovery && !parkedForReturn()) recovery.cancelled = true;
         if (c.canRecheck && (!permitted() || !auto.linkOn || live().moving)) cancelReturn();
     }
     async function parkedReturn() {
-        const task = recovery = {cancelled:false, opening:false};
-        const eligible = () => !task.cancelled && parkedForReturn();
+        const task = recovery = {cancelled:false, opening:false, network:!!c.network};
+        const eligible = () => !task.cancelled && parkedForReturn() &&
+            (!task.network || (get('driveLink') === 'on' && auto.resumeAt === null));
         auto.fault = true;
         try {
             const result = await c.recheck(eligible);
             lastReturn = now();
-            if (!eligible() || !result || result.requested !== 'OEM' || !result.accepted ||
-                result.releasePending || !c.real || c.blocked || result.banks.length !== 2 ||
-                !result.banks.every(b => b.accepted === true && b.released === true)) return;
+            if (!eligible() || !result || result.releasePending || !c.real || c.blocked ||
+                result.banks.length !== 2 || c.canRecheck) return;
+            const accepted = result.requested === 'OEM' && result.accepted === true &&
+                result.banks.every(b => b.accepted === true && b.released === true);
+            if (!accepted && !(task.network && result.noOverride === true)) return;
             // Do not use press('OEM'), which deliberately turns off driveLink.
             // Only the ordinary programme may issue OPEN, still guarded in P.
             recheck = false;
             auto.fault = false;
+            auto.failedStage = null;
+            auto.cleanBusy = false;
             task.opening = true;
             await auto.tick();
+            if (task.network && !auto.active && auto.linkOn) auto.fault = true;
         } finally {
             recovery = null;
             paint();
@@ -156,11 +170,12 @@ function createSession(ctx, options) {
         monitorReturn();
         if (!recovery && c.canRecheck && !pending && !refreshing && !c.state.busy &&
             !auto.active && !auto.inflight && !hold.polling && !hold.learning &&
-            c.link.available && parkedForReturn() && now() - lastReturn >= STARTUP_RETRY_MS)
+            c.link.available && parkedForReturn() && now() - lastReturn >= STARTUP_RETRY_MS &&
+            (!c.network || now() - c.network.since >= STARTUP_RETRY_MS))
             return run(parkedReturn());
         // An earlier adjustment error may stop writes, never the read-only
         // discovery that the next ignition and manual choices depend on.
-        if (permitted() && !pending && !refreshing && (recheck || c.blocked) && !c.state.releasePending &&
+        if (permitted() && !pending && !refreshing && !c.network && (recheck || c.blocked) && !c.state.releasePending &&
             !c.state.busy && !auto.active && !auto.inflight &&
             c.link && c.link.available && live().ready === true && !hold.polling && !hold.learning) {
             const plan = auto.plan();
@@ -175,7 +190,7 @@ function createSession(ctx, options) {
         if (c.state.retryingReturn && action !== 'OEM') return Promise.resolve(false);
         if (action === 'OEM') parkEpoch++;
         if (action === 'OEM') cancelReturn();
-        if (action !== 'OEM' && (recovery || c.state.releasePending)) return Promise.resolve(false);
+        if (action !== 'OEM' && (recovery || c.network || c.state.releasePending)) return Promise.resolve(false);
         if (action === 'OEM' && c.state.releasePending) {
             const readyAtPress = live().ready === true;
             return run(auto.press('OEM')).then(() => {
@@ -203,14 +218,18 @@ function createSession(ctx, options) {
         v.releasePending = !!c.state.releasePending;
         v.checkingReturn = (v.releasePending && c.returning === true) || c.state.retryingReturn === true;
         if (v.checkingReturn) v.holding = false;
-        v.waitingReturn = v.releasePending && !v.checkingReturn && !!c.canRecheck;
+        v.waitingNetwork = !!c.network;
+        v.waitingReturn = !v.checkingReturn && !!c.canRecheck;
         v.busy = !!(recovery || refreshing || auto.inflight || v.busy);
         v.demo = !v.releasePending && !auto.active && !v.busy && !auto.fault &&
             (get('demo') === 'on' || (get('demo') === 'auto' && !v.armedSetting && d.rpm === null));
         v.simulated = v.demo;
         if (v.waitingStart) v.note = {text:'진단 통신 사용 중 · 첫 열림 대기',warn:false};
         else if (v.checkingReturn) v.note = {text:'양쪽 순정 복귀 확인 중',warn:true};
-        else if (v.waitingReturn) {
+        else if (v.waitingNetwork) {
+            v.note = {text:!c.link.available ? '진단 서비스 연결 대기' :
+                '1초 간격으로 통신 확인 · P단 정차 유지',warn:true};
+        } else if (v.waitingReturn) {
             const plan = auto.plan();
             const text = saved === false ? '설정 저장 미확인' :
                 !c.link.available ? '차량 연결 대기' :
@@ -224,6 +243,7 @@ function createSession(ctx, options) {
             const reason = v.error === 'storage' ? '설정 저장 미확인' :
                 v.error === 'conditions' ? '자동 재개 중지 · 신호 확인' :
                 !c.link.available ? '차량 연결 미확인' :
+                v.networkReturn ? '통신 복구 후 순정 복귀 실패' :
                 v.restartReturn ? '재시동 후 순정 복귀 실패' :
                 rows.some(b => b.conflict) ? '명령값 불일치 후 복귀 실패' :
                 rows.some(b => b.rollback) ? '제어 중단 후 복귀 실패' :
@@ -240,7 +260,8 @@ function createSession(ctx, options) {
             v.comm = 'NONE';
             v.accepted = null;
             v.banks = [0,1].map(() => ({present:false,accepted:null,commandedPct:null}));
-        } else if (panic && !v.releasePending) v.note = {text:'제어 중지',warn:true};
+        } else if (v.waitingNetwork) return v;
+        else if (panic && !v.releasePending) v.note = {text:'제어 중지',warn:true};
         else if (permitted() && recheck && !v.releasePending && !auto.fault)
             v.note = {text:d.ready ? '제어기 두 대 확인 대기' : '시동 및 회전수 신호 대기',warn:false};
         else if (permitted() && !refreshing && !enabled() && !v.releasePending && !auto.fault)
@@ -272,6 +293,22 @@ function createSession(ctx, options) {
         c.link.onAvailable(on => {
             if (stopped || !!on === lastLink) return;
             lastLink = !!on;
+            if (!on && (auto.active || c.state.releasePending || c.network)) {
+                // Retire the old hold synchronously. Even an immediate
+                // reconnect must not turn refresh() into an OEM + OPEN.
+                auto.active = false;
+                auto.manual = 'OEM';
+                auto.sent = null;
+                auto.nextAt = Infinity;
+                auto.cleanBusy = false;
+                if (!auto.retry) auto.forceRelease = false;
+                auto.fault = true;
+            }
+            if (c.network || c.state.releasePending) {
+                if (recovery) recovery.cancelled = true;
+                paint();
+                return;
+            }
             if (recovery) cancelReturn();
             if (permitted() || auto.active || c.state.releasePending) refresh(false);
         });

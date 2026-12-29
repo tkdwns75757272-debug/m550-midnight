@@ -100,6 +100,7 @@ class Pair {
             results[i] = r;
             const row = rows[i];
             row.released = r.ok;
+            row.returnPath = path;
             row.returnNotTaken = r.undispatched === true;
             row.rollback = rollback;
             if (!r.ok) row.returnIssue = issue(r);

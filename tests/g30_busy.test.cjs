@@ -44,7 +44,11 @@ async function bench(config={}) {
             };
             const echo = extra => response([q.serviceID+64].concat(d.slice(0,3),extra||[]));
             if (d.length===2) {
-                if(d[0]===241){scans++;return echo([15,26,config.changed && scans>1?32:16]);}
+                if(d[0]===241){
+                    scans++;
+                    if(config.onRead && await config.onRead(scans))return busy;
+                    return echo([15,26,config.changed && scans>1?32:16]);
+                }
                 if(d[0]===99 && q.targetAddress===19 && scans<=config.busyScans) return busy;
                 return echo([3,232]);
             }
@@ -109,12 +113,16 @@ async function ignition() {
         assert.deepEqual(b.actions,['adjust1'].concat(expected),opt);
         assert(!b.session.view().releasePending && !b.cfg.g30Handback,opt);
         if(opt==='busy'){
-            await b.check(25000);
+            assert(b.session.view().waitingNetwork);
+            await b.check(999);
             assert.deepEqual(b.actions,['adjust1','adjust1']);
+            await b.check(1000);
+            await b.check(25000);
+            assert.deepEqual(b.actions,['adjust1','adjust1','adjust1']);
             b.reply(()=>null);
             await change(b,26000,off);
             await change(b,27000,on);
-            assert.deepEqual(b.actions,['adjust1','adjust1'].concat(open));
+            assert.deepEqual(b.actions,['adjust1','adjust1','adjust1'].concat(open));
         }
         await b.session.stop();
     }
@@ -199,8 +207,137 @@ async function ignition() {
     }
     console.log('PASS: 10 ignition cycles, no-menu startup, transient refusal, true OFF, stored recovery, guards');
 }
+async function connectivity(){
+    const first=open.concat(oem);
+    // A pending scan must not overlap a later timer tick. Time is measured
+    // from completion of that scan, not from its start.
+    {
+        let finish;
+        const b=await bench({onRead:n=>n===2 ? new Promise(r=>{finish=r;}) : false});
+        b.reply(fault);
+        await b.check(0);
+        b.reply(()=>null);
+        const pending=b.check(1000);
+        await settle();
+        for(let ms=1100;ms<=5000;ms+=100)await b.check(ms);
+        assert.equal(b.scans(),2);
+        assert.deepEqual(b.actions,first);
+        finish(true);
+        await pending;
+        await b.check(5999);
+        assert.equal(b.scans(),2);
+        await b.check(6000);
+        assert.deepEqual(b.actions,first.concat(oem,open));
+        await b.session.stop();
+    }
+    {
+        // Drop between two *accepted* hold cycles. No stale success and no
+        // sending on an unavailable link. Both units must verify anew.
+        const b=await bench();
+        await b.check(0);
+        b.available(false);
+        assert(b.session.view().waitingNetwork);
+        assert(!b.session.view().holding);
+        await b.check(10000);
+        assert.deepEqual(b.actions,open);
+        assert.equal(b.scans(),1);
+        b.available(true);
+        await b.check(10100);
+        assert.deepEqual(b.actions,open.concat(oem,open));
+        assert(b.session.view().holding);
+        for(let j=0;j<5;j++){
+            b.available(false);b.available(true);
+            await settle();
+            await b.check(12100+j*2000);
+        }
+        assert.deepEqual(b.actions,open.concat(oem,open));
+        assert(b.session.view().releasePending && !b.session.view().waitingNetwork);
+        await b.session.stop();
+    }
+    for (const manual of [true,false]){
+        const b=await bench();
+        if(manual)await b.session.press('OPEN');
+        else await b.check(0);
+        if(!manual)Object.assign(b.live,{park:false,moving:true});
+        await b.check(1100);
+        b.available(false); b.available(true);
+        await settle();
+        await b.check(8000);
+        assert.deepEqual(b.actions,open);
+        assert(b.session.view().releasePending && !b.session.view().holding);
+        await b.session.stop();
+    }
+    for(const cause of ['shift','manual','panic','stop','rpm','eco','stale','disarm','change','restart']){
+        const b=await bench({changed:cause==='change'});
+        b.reply(fault);
+        await b.check(0);
+        assert(b.session.view().waitingNetwork,cause);
+        b.reply(()=>null);
+        if(cause==='shift')b.live.park=false;
+        if(cause==='manual')await b.session.press('OEM');
+        if(cause==='panic')await b.session.setPanic(true);
+        if(cause==='stop'||cause==='restart')await b.session.stop();
+        if(cause==='rpm')b.live.rpm=0;
+        if(cause==='eco')b.live.drive=7;
+        if(cause==='stale')b.live.freshForReturn=false;
+        if(cause==='disarm')b.cfg.arm='off';
+        await b.check(200);
+        Object.assign(b.live,{rpm:950,park:true,freshForReturn:true,drive:4});
+        await b.check(1000);
+        await b.check(15000);
+        assert.deepEqual(b.actions,cause==='manual'?first.concat(oem):first,cause);
+        if(cause==='manual')assert.equal(b.cfg.driveLink,'off');
+        if(cause==='restart'){
+            const next=await bench({saved:b.cfg});
+            await next.check(1000);
+            assert(!next.session.view().waitingNetwork);
+            assert(next.session.view().releasePending);
+            assert.deepEqual(next.actions,[]);
+            await next.session.stop();
+        }
+        await b.session.stop();
+    }
+    for(const failure of ['busy','negative','malformed','timeout','stale','interrupt','again']){
+        const b=await bench();
+        b.reply(fault);
+        await b.check(0);
+        b.reply(op=>{
+            if(failure==='again')return op==='adjust2'?busy:null;
+            if(op!=='return2')return;
+            if(failure==='stale'){b.live.park=false;b.check(1100);return;}
+            if(failure==='interrupt'){b.available(false);return;}
+            return failure==='busy'?busy:failure==='timeout'?'NO_ERROR':failure;
+        });
+        const work=b.check(1000);
+        if(failure==='timeout')await advance(3000,2);
+        await work;
+        await settle();
+        b.live.park=true;
+        if(failure==='interrupt')b.available(true);
+        await settle();
+        for(let ms=2000;ms<45000;ms+=1000)await b.check(ms);
+        assert.deepEqual(b.actions,failure==='again'?first.concat(oem,open,oem):first.concat(oem),failure);
+        assert(!b.session.view().holding && !b.session.view().waitingNetwork,failure);
+        if(failure!=='again')assert(b.session.view().releasePending,failure);
+        await b.session.stop();
+    }
+    {
+        // Eligibility must still be checked between the two new OPENs.
+        const b=await bench();
+        b.reply(fault);
+        await b.check(0);
+        b.reply(op=>{if(op==='adjust1'){b.live.park=false;b.check(1010);}});
+        await b.check(1000);
+        assert.deepEqual(b.actions,first.concat(oem,'adjust1','return1'));
+        await b.check(12000);
+        assert(!b.session.view().holding);
+        await b.session.stop();
+    }
+    console.log('PASS G30 serial 1s probes, idle disconnect, manual locks, identity checks, cancellation and bounded recovery');
+}
 async function cases() {
     await ignition();
+    await connectivity();
     {
         const b=await bench({busyScans:1});
         await b.check(999);
@@ -214,30 +351,43 @@ async function cases() {
     }
     // Same 0.2.4 warning after a first paired attempt or a later hold.
     for (const repeat of [false,true]) {
-        const b=await bench();
+        let unavailable=true;
+        const b=await bench({onRead:n=>n>1 && unavailable});
         if (repeat) await b.check(0);
         b.reply(repeat ? ()=>busy : fault);
-        const work=b.check(repeat?5000:0);
-        await settle();
+        const at=repeat?5000:0;
+        await b.check(at);
         const first=(repeat?open.concat('adjust1'):open).concat(oem);
         assert.deepEqual(b.actions,first);
-        assert.equal(b.cfg.g30Handback,'manual');
-        assert(b.lines().includes('순정 복귀 확인 중'));
+        assert.match(b.cfg.g30Handback,/^manual:0F1A10:el:el$/);
+        assert(b.lines().includes('통신 복구 대기'));
+        assert(b.lines().some(s=>s.includes('1초 간격으로 통신 확인')));
+        assert(!b.lines().some(s=>s.includes('순정 선택') || s.includes('다음 시동 대기')));
         assert(!b.session.view().holding && !b.lines().includes('5초마다 재요청'));
-        await advance(1000);
-        await advance(2000);
-        await work;
-        await b.check(30000);
-        assert.deepEqual(b.actions,first.concat(oem,oem));
-        assert.equal(b.cfg.g30Handback,'manual');
+        await b.check(at+999);
+        assert.equal(b.scans(),1);
+        for(let j=1;j<=20;j++){
+            await b.check(at+j*1000);
+            assert.equal(b.scans(),j+1);
+            await b.check(at+j*1000+999);
+            assert.equal(b.scans(),j+1);
+        }
+        assert.deepEqual(b.actions,first);
+        assert.match(b.cfg.g30Handback,/^manual:0F1A10:el:el$/);
         assert.equal(b.cfg.driveLink,'on');
         assert(b.session.view().releasePending);
         assert(!b.session.view().holding);
-        const lines=b.lines();
-        assert.equal(lines.filter(s=>s==='진단 통신 사용 중').length,2);
-        assert(lines.includes('재요청 중지') && lines.includes('자동 제어 중지'));
-        assert(lines.some(s=>s.includes(repeat?'열림 유지 중단 · DME 1':'첫 열림 중단 · DME 2') &&
-            s.includes('진단 통신 사용 중') && s.endsWith('순정 선택')),lines);
+        unavailable=false;
+        b.reply(()=>null);
+        await b.check(at+21000);
+        assert.deepEqual(b.actions,first.concat(oem,open));
+        assert.equal(b.cfg.g30Handback,'');
+        assert(b.session.view().holding && !b.session.view().waitingNetwork);
+        assert(b.lines().includes('양쪽 요청 수락') && b.lines().includes('5초마다 재요청'));
+        await b.check(at+25999);
+        assert.deepEqual(b.actions,first.concat(oem,open));
+        await b.check(at+26000);
+        assert.deepEqual(b.actions,first.concat(oem,open,open));
         await b.session.stop();
     }
     {
@@ -245,7 +395,7 @@ async function cases() {
         let stale;
         b.reply((op,n,respond)=>{
             if(op==='return1') {stale=respond;return busy;}
-            if(op==='adjust2')return busy;
+            if(op==='adjust2')return 'BUSY'; // generic busy cannot grant automatic recovery
         });
         const work=b.check(0);
         await settle();
@@ -291,7 +441,7 @@ async function cases() {
     }
     for (const cause of ['shift','stop','link','panic','disable','stale','shutdown']) {
         const b=await bench();
-        b.reply(fault);
+        b.reply(op=>op==='adjust2'?'BUSY':fault(op));
         const work=b.check(0);
         await settle();
         let pending;

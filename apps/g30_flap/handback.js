@@ -34,8 +34,9 @@ class Handback {
             return true;
         } catch (_) { return false; }
     }
-    lock() {
-        const prior = this.ticket;
+    lock(index, paths) {
+        const prior = this.ticket || (knownTwin(index) && Array.isArray(paths) && paths.length === 2 &&
+            paths.every(p => p === 'el' || p === 'ger') ? {index,paths} : null);
         this.ticket = null;
         const value = prior ? [LOCK,prior.index].concat(prior.paths).join(':') : LOCK;
         if (this.record === value) return true;

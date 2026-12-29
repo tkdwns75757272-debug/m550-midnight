@@ -66,9 +66,9 @@ async function simulate(failure) {
     assert.equal(v.selected,'DRIVE');
     assert.equal(v.releasePending,true);
     assert.equal(v.holding,false);
-    // Only undispatched OEM at verified shutdown qualifies. If still busy
-    // at the single parked check, both requests stay locked and no OPEN.
-    assert.equal(returns,failure==='busy'?4:2);
+    // Only explicit non-admission can enter the network monitor. If the
+    // one guarded recovery itself fails, both stay locked and no OPEN.
+    assert.equal(returns,failure==='busy'?6:2);
     assert.equal(v.waitingReturn,false);
     assert.match(cfg.g30Handback,/^manual/);
     assert.equal(opens,2);
@@ -82,5 +82,5 @@ async function simulate(failure) {
 }
 (async()=>{
     for(const f of ['busy','transport','call','response','refused']) await simulate(f);
-    console.log('PASS: transport error categories, one verified restart check, no false success');
+    console.log('PASS: transport error categories, bounded parked recovery, no false success');
 })().catch(e=>{console.error(e);process.exitCode=1;});

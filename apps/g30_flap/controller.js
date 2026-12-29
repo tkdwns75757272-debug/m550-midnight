@@ -14,6 +14,10 @@ class Controller {
         this.ctx = ctx;
         this.enabled = options && options.enabled || (() => true);
         this.retryWindow = options && options.retryWindow || (() => null);
+        this.monitor = options && options.monitor || (() => false);
+        this.now = options && options.now || (() => process.uptime() * 1000);
+        this.network = null;
+        this.usedRecovery = false;
         this.link = new DiagLink(ctx.signals, ctx.log);
         this.pair = new Pair();
         this.handback = new Handback(ctx.settings, this.pair);
@@ -24,10 +28,19 @@ class Controller {
         this.queue = Promise.resolve();
         this.state = this._blank();
         this.link.onAvailable(() => {
+            // Only an idle, acknowledged automatic pair can survive a lost
+            // link as a recovery candidate. In-flight work stays uncertain.
+            const prior = this.ident;
+            const resume = !this.link.available && !this.network && !this.pending &&
+                this.state.requested === 'OPEN' && this.state.accepted === true &&
+                this.state.banks.every(b => b.accepted === true && !b.conflict) &&
+                this.pair.held.every(Boolean) && !this.handback.record && !this.pair.releasePending &&
+                prior && this.monitor(true);
             // Every reconnect needs new evidence, even if the same objects
             // are reused. No old positive reply is allowed across that gap.
             this.generation++;
             this.pair.invalidate();
+            if (resume) this._watch(prior, this.pair.held.slice());
             if (this.pair.releasePending && !this.handback.record) this.handback.lock();
             this.ident = null;
             this.state = this._blank();
@@ -101,37 +114,64 @@ class Controller {
         });
     }
 
-    get canRecheck() { return !!this.handback.ticket && this.pair.releasePending; }
+    // This invitation exists only in this ignition and never upgrades an
+    // existing manual lock. Persist uncertainty, never permission to resume.
+    _watch(ident, paths) {
+        if (this.usedRecovery || this.network || this.handback.ticket ||
+            !this.armedSetting || this.ctx.settings.get('driveLink') !== 'on') return;
+        if (paths && (paths.length !== 2 || !paths.every((p,i) =>
+            (p === 'el' || p === 'ger') && ident.units[i][p]))) return;
+        if (this.pair.releasePending && !this.handback.lock(ident.sgbdIndex, paths)) return;
+        this.usedRecovery = true;
+        this.network = {index:ident.sgbdIndex, paths, units:ident.units, since:this.now()};
+    }
+
+    get canRecheck() { return !!this.network || (!!this.handback.ticket && this.pair.releasePending); }
     cancelRecheck() {
+        this.network = null;
         if (this.handback.ticket) this.handback.lock();
     }
 
     // A read may be repeated when one unit isn't ready. The paired OEM write
     // can be attempted only once, after durably converting the ticket to a lock.
     recheck(eligible) {
-        const ticket = this.handback.ticket;
+        const network = this.network;
+        const ticket = network || this.handback.ticket;
+        const same = () => (network ? this.network : this.handback.ticket) === ticket;
         const epoch = this.link.epoch, generation = this.generation;
         const allowed = () => this.armedSetting && this.link.available &&
             this.link.epoch === epoch && this.generation === generation && eligible();
         return this._serial(async () => {
-            if (!ticket || !this.canRecheck || this.handback.ticket !== ticket || !allowed()) return;
-            const current = () => allowed() && this.handback.ticket === ticket;
+            if (!ticket || !this.canRecheck || !same() || !allowed()) return;
+            const current = () => allowed() && same();
             const next = await this.link.identifyDme(current, true);
             if (!current()) return;
             this.ident = next;
             this.state = this._blank();
             if (!matches(next,this.link)) return;
             if (next.sgbdIndex !== ticket.index ||
-                !ticket.paths.every((path,i) => next.units[i][path])) {
+                (network && !network.units.every((u,i) => u.el === next.units[i].el && u.ger === next.units[i].ger)) ||
+                (ticket.paths && !ticket.paths.every((path,i) => next.units[i][path]))) {
                 this.cancelRecheck();
                 return;
             }
-            if (!this.handback.lock() || !allowed()) return;
+            this.network = null;
+            // When no request left the transport and nothing was held,
+            // there is no OEM request to make or acknowledgement to invent.
+            if (network && !ticket.paths) {
+                if (!this.pair.releasePending && !this.pair.held.some(Boolean) &&
+                    !this.handback.record && allowed()) this.state.noOverride = true;
+                return;
+            }
+            this.pair.releasePending = true;
+            this.state.releasePending = true;
+            if (!this.handback.lock(ticket.index, ticket.paths) || !allowed()) return;
             // Request hand-back on both original paths, including the bank
             // which may already have replied before shutdown. Never adjust here.
             this.pair.held = ticket.paths.slice();
             const result = this.state = this._blank();
-            result.restartReturn = true;
+            result.restartReturn = !network;
+            result.networkReturn = !!network;
             this.returning = true;
             const ok = await this.pair.run(this.link, next, 'OEM', result.banks, allowed);
             const currentLink = matches(next,this.link);
@@ -145,6 +185,10 @@ class Controller {
                 this.state.releasePending = true;
                 this.state.error = problem;
                 this.state.accepted = false;
+                if (!network && problem === 'release' && allowed() && this.monitor(false) &&
+                    result.banks.some(b => b.returnNotTaken) &&
+                    result.banks.every(b => b.released === true || b.returnNotTaken))
+                    this._watch(next, ticket.paths.slice());
                 return;
             }
             result.releasePending = false;
@@ -189,8 +233,18 @@ class Controller {
             // delayed rollback must not look like a clean start. The separate
             // one-shot ignition recovery in recheck() never gets this option.
             const window = this.retryWindow();
+            const automatic = mode === 'OPEN' && window !== null && !this.handback.record &&
+                this.ctx.settings.get('driveLink') === 'on' && !this.usedRecovery;
+            const watchable = () => automatic && window === this.retryWindow() &&
+                serial === this.generation && this.armedSetting && matches(ident,this.link) &&
+                this.monitor(false) && result.banks.some(b => b.driveNotTaken) &&
+                result.banks.every(b => !b.conflict && (!b.driveIssue || b.driveNotTaken)) &&
+                result.banks.every(b => b.released === true || b.returnNotTaken);
             let locked = false;
             const canRetry = () => {
+                // For a clear automatic transport interruption, poll with
+                // reads first instead of sending timed OEM retries.
+                if (watchable()) return false;
                 if (ending || window === null || window !== this.retryWindow() ||
                     serial !== this.generation || !this.armedSetting || this.ident !== ident ||
                     !this._canReturn()) return false;
@@ -211,15 +265,18 @@ class Controller {
                 this.retryWindow() === window && this.ctx.settings.get('driveLink') === 'on' &&
                 this.ident === ident && !this.handback.record && !this.pair.releasePending && allowed();
             const cleanStart = () => parkedStart() && !this.pair.held.some(Boolean);
+            let idleCheck = false;
             if (!ok && result.banks[0].neverStarted && cleanStart()) {
                 result.waitingStart = true;
                 await new Promise(resolve => setTimeout(resolve, 1000));
                 const next = cleanStart() ? await this.link.identifyDme(cleanStart, true) : null;
                 result.waitingStart = false;
+                idleCheck = cleanStart() && !matches(next, this.link);
                 if (cleanStart() && matches(next, this.link) && next.sgbdIndex === ident.sgbdIndex &&
                     next.units.every((u,i) => u.el === ident.units[i].el && u.ger === ident.units[i].ger)) {
                     result.banks = banks(next);
                     ok = await this.pair.run(this.link, next, mode, result.banks, parkedStart, canRetry);
+                    idleCheck = result.banks[0].neverStarted === true;
                     result.retryingReturn = false;
                 }
             }
@@ -256,6 +313,11 @@ class Controller {
                 !this.handback.record && !this.pair.held.some(Boolean) &&
                 result.banks.some(b => b.driveNotTaken) && (result.banks[0].neverStarted === true ||
                     result.banks.every(b => b.rollback && b.released === true));
+            if (!ok && !saveFailed && !locked && !this.usedRecovery) {
+                if (watchable()) this._watch(ident, result.banks.map(b => b.returnPath));
+                else if (idleCheck && automatic && cleanStart() && this.monitor(false))
+                    this._watch(ident, null);
+            }
         });
     }
 }

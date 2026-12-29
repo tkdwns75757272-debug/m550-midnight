@@ -62,6 +62,7 @@ function bankState(v, b) {
 
 function message(v, states) {
     if (v.checkingReturn) return ['순정 복귀 확인 중', 'warn'];
+    if (v.waitingNetwork) return ['두 제어기 연결 확인 중', 'idle'];
     if (v.releasePending && (v.error === 'storage' || v.error === 'conditions'))
         return ['자동 재개 중지', 'warn'];
     if (v.releasePending) return ['순정 복귀 미확인', 'warn'];
@@ -117,7 +118,7 @@ const details = {
 };
 
 function interrupted(v) {
-    if (!v.failedStage || v.busy || !v.real || v.comm !== 'OK' || v.error === 'storage' ||
+    if (!v.failedStage || v.waitingReturn || v.checkingReturn || v.busy || !v.real || v.comm !== 'OK' || v.error === 'storage' ||
         !v.banks || v.banks.some(b => b.conflict)) return '';
     const bank = v.banks.findIndex(b => b.driveIssue);
     if (bank < 0 && !v.banks.some(b => b.rollback)) return '';
@@ -181,7 +182,7 @@ function draw(cv, G, t, v, acts) {
 
     bank(cv, G, t, v, 0, 40, top, 504, height, banks[0], states[0], colors);
     bank(cv, G, t, v, 1, 1056, top, 504, height, banks[1], states[1], colors);
-    const title = v.checkingReturn ? '순정 복귀 요청' : v.waitingReturn ? '자동 확인 대기' :
+    const title = v.checkingReturn ? '순정 복귀 요청' : v.waitingNetwork ? '통신 복구 대기' : v.waitingReturn ? '자동 확인 대기' :
         halted ? '자동 제어 중지' : disabled(v) ? '제어 대기' : REQUEST[v.requested] || '요청 대기';
     text(cv, title, 800, cy - 19, 51, t.text, 486, 'center');
     text(cv, msg[0], 800, cy + 27, 29, colors[msg[1]], 482, 'center');
@@ -206,7 +207,7 @@ function draw(cv, G, t, v, acts) {
     // HMI-only layouts use the native lower bar. Fullscreen uses kit targets.
     if (cv.own) BUTTONS.forEach((b, i) => {
         const manual = b[0] === 'OPEN' || b[0] === 'CLOSED';
-        const unavailable = disabled(v) || (b[0] !== 'OEM' && (v.busy || v.releasePending ||
+        const unavailable = disabled(v) || (b[0] !== 'OEM' && (v.busy || v.waitingNetwork || v.releasePending ||
             (!sim && (v.blocked || (manual && v.canManual === false)))));
         const selected = b[0] === v.selected && !unavailable;
         const opts = { key: 'g30_' + b[0], busy: !!unavailable };
