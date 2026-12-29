@@ -185,7 +185,7 @@ class Controller {
             const paths = ending ? this.pair.held.slice() : null;
             if (ending) this.handback.lock();
             this.returning = oem;
-            // Persist the manual lock before sleeping. A restart during a
+            // Persist the manual lock before waiting on uncertain returns. A restart during a
             // delayed rollback must not look like a clean start. The separate
             // one-shot ignition recovery in recheck() never gets this option.
             const window = this.retryWindow();
@@ -203,9 +203,32 @@ class Controller {
             };
             let ok = await this.pair.run(this.link, ident, mode, result.banks, allowed, canRetry);
             result.retryingReturn = false;
+            // No frame accepted on either bank, no existing override. One
+            // delayed admission attempt for the saved automatic choice only.
+            // Do not reuse an outstanding listener, a stale scan or a changed
+            // parked window. A hold or partial pair never uses this branch.
+            const parkedStart = () => mode === 'OPEN' && window !== null &&
+                this.retryWindow() === window && this.ctx.settings.get('driveLink') === 'on' &&
+                this.ident === ident && !this.handback.record && !this.pair.releasePending && allowed();
+            const cleanStart = () => parkedStart() && !this.pair.held.some(Boolean);
+            if (!ok && result.banks[0].neverStarted && cleanStart()) {
+                result.waitingStart = true;
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                const next = cleanStart() ? await this.link.identifyDme(cleanStart, true) : null;
+                result.waitingStart = false;
+                if (cleanStart() && matches(next, this.link) && next.sgbdIndex === ident.sgbdIndex &&
+                    next.units.every((u,i) => u.el === ident.units[i].el && u.ger === ident.units[i].ger)) {
+                    result.banks = banks(next);
+                    ok = await this.pair.run(this.link, next, mode, result.banks, parkedStart, canRetry);
+                    result.retryingReturn = false;
+                }
+            }
+            // At a verified ignition-off only, a deferred OEM request needs
+            // the same parked, paired verification as a lost shutdown reply.
+            // Never turn a refusal, mismatched echo or arbitrary BUSY into a ticket.
             if (ending && !ok && this.pair.releasePending && allowed() && shutdown() &&
-                result.banks.some(b => b.noReply) &&
-                result.banks.every(b => b.released === true || b.noReply === true))
+                result.banks.every(b => b.released === true || b.noReply === true || b.returnNotTaken === true) &&
+                result.banks.some(b => b.noReply || b.returnNotTaken))
                 this.handback.remember(ident.sgbdIndex, paths);
             if (!matches(ident, this.link)) {
                 this.pair.invalidate();
@@ -213,6 +236,10 @@ class Controller {
                 this.state.requested = mode;
                 this.state.accepted = false;
                 this.state.error = this.pair.releasePending ? 'release' : 'link';
+                // A disconnect during the admission delay invalidates the
+                // scan, not the fact that no request ever left the service.
+                this.state.cleanBusy = mode === 'OPEN' && result.banks[0].neverStarted === true &&
+                    !this.pair.releasePending && !this.handback.record && !this.pair.held.some(Boolean);
                 return;
             }
             const returned = oem ? ok : locked && !this.pair.releasePending &&
@@ -223,6 +250,12 @@ class Controller {
             result.accepted = ok === true && result.banks.every(b => b.accepted === true);
             result.error = result.accepted ? null : saveFailed ? 'storage' : result.releasePending ? 'release' :
                 result.banks.some(b => b.conflict) ? 'conflict' : 'rejected';
+            // Only a fresh ignition can clear this transient stop. It must
+            // already be certain no previous adjustment is outstanding.
+            result.cleanBusy = mode === 'OPEN' && result.error === 'rejected' &&
+                !this.handback.record && !this.pair.held.some(Boolean) &&
+                result.banks.some(b => b.driveNotTaken) && (result.banks[0].neverStarted === true ||
+                    result.banks.every(b => b.rollback && b.released === true));
         });
     }
 }

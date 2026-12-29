@@ -124,7 +124,8 @@ function interrupted(v) {
     const cause = bank < 0 ? '조건 변경' :
         'DME ' + (bank + 1) + ' ' + (details[v.banks[bank].driveIssue] || '요청 실패');
     return v.failedStage + ' 중단 · ' + cause +
-        (v.releasePending ? ' · 복귀 미확인 · 연결 확인 후 순정 선택' : ' · 반복 중지');
+        (v.releasePending ? ' · 복귀 미확인 · 연결 확인 후 순정 선택' :
+            v.cleanBusy && v.selected === 'DRIVE' ? ' · 다음 시동 대기' : ' · 반복 중지');
 }
 
 function bank(cv, G, t, v, i, x, y, w, h, b, state, colors) {

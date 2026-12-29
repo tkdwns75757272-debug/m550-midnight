@@ -44,7 +44,7 @@ function createSession(ctx, options) {
     // Immediate OEM hand-back remains available outside it as before.
     function retryWindow() {
         const d = live();
-        return permitted() && !refreshing && !recheck && !recovery && d.ready === true &&
+        return permitted() && saved !== false && !refreshing && !recheck && !recovery && d.ready === true &&
             !d.switchingOff && d.park === true && !d.moving && d.freshForReturn === true ? parkEpoch : null;
     }
     const enabled = () => permitted() && !refreshing && !recheck && !!(c.link && c.link.available) &&
@@ -57,6 +57,15 @@ function createSession(ctx, options) {
             recheck = true;
             lastScan = lastReturn = -Infinity;
         }
+        // The off event can occur while the previous request is settling.
+        // Hold the restart until it has finished. RPM dips and lost signals
+        // alone never qualify and a fresh paired scan is still required.
+        if (recheck && auto.fault && auto.linkOn && permitted() && saved !== false &&
+            !auto.inflight && !c.state.busy && auto.cleanBusy && !c.state.releasePending) {
+            auto.fault = false;
+            auto.cleanBusy = false;
+            auto.failedStage = null;
+        }
     }
     function onSignal(field) {
         if (stopped) return;
@@ -68,6 +77,7 @@ function createSession(ctx, options) {
     function run(p) {
         return Promise.resolve(p).catch(() => {
             ctx.log.warn('제어 요청 오류 · 반복 중지');
+            auto.cleanBusy = false;
             auto.fault = true;
             paint();
         });
@@ -148,8 +158,10 @@ function createSession(ctx, options) {
             !auto.active && !auto.inflight && !hold.polling && !hold.learning &&
             c.link.available && parkedForReturn() && now() - lastReturn >= STARTUP_RETRY_MS)
             return run(parkedReturn());
+        // An earlier adjustment error may stop writes, never the read-only
+        // discovery that the next ignition and manual choices depend on.
         if (permitted() && !pending && !refreshing && (recheck || c.blocked) && !c.state.releasePending &&
-            !c.state.busy && !auto.active && !auto.inflight && !auto.fault &&
+            !c.state.busy && !auto.active && !auto.inflight &&
             c.link && c.link.available && live().ready === true && !hold.polling && !hold.learning) {
             const plan = auto.plan();
             const startup = auto.linkOn && plan.running && plan.family === 'OPEN';
@@ -196,7 +208,8 @@ function createSession(ctx, options) {
         v.demo = !v.releasePending && !auto.active && !v.busy && !auto.fault &&
             (get('demo') === 'on' || (get('demo') === 'auto' && !v.armedSetting && d.rpm === null));
         v.simulated = v.demo;
-        if (v.checkingReturn) v.note = {text:'양쪽 순정 복귀 확인 중',warn:true};
+        if (v.waitingStart) v.note = {text:'진단 통신 사용 중 · 첫 열림 대기',warn:false};
+        else if (v.checkingReturn) v.note = {text:'양쪽 순정 복귀 확인 중',warn:true};
         else if (v.waitingReturn) {
             const plan = auto.plan();
             const text = saved === false ? '설정 저장 미확인' :

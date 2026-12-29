@@ -58,13 +58,19 @@ async function simulate(failure) {
     interrupted=true;
     Object.assign(vehicle,{ready:false,switchingOff:true,rpm:0,park:false});
     await session.check();
+    assert.equal(returns,2);
+    assert.equal(session.view().waitingReturn,failure==='busy');
     Object.assign(vehicle,{ready:true,switchingOff:false,rpm:1100,park:true});
     for(time=100;time<=15000;time+=100)await session.check();
     const v=session.view(), labels=frame(v).lines;
     assert.equal(v.selected,'DRIVE');
     assert.equal(v.releasePending,true);
     assert.equal(v.holding,false);
-    assert.equal(returns,2);
+    // Only undispatched OEM at verified shutdown qualifies. If still busy
+    // at the single parked check, both requests stay locked and no OPEN.
+    assert.equal(returns,failure==='busy'?4:2);
+    assert.equal(v.waitingReturn,false);
+    assert.match(cfg.g30Handback,/^manual/);
     assert.equal(opens,2);
     assert.deepEqual(v.banks.map(b=>b.returnIssue),[failure,failure]);
     const label={busy:'진단 통신 사용 중',transport:'통신 요청 거절',call:'통신 호출 오류',
@@ -76,5 +82,5 @@ async function simulate(failure) {
 }
 (async()=>{
     for(const f of ['busy','transport','call','response','refused']) await simulate(f);
-    console.log('PASS: kit transport errors remain distinct, no automatic retry or false success');
+    console.log('PASS: transport error categories, one verified restart check, no false success');
 })().catch(e=>{console.error(e);process.exitCode=1;});

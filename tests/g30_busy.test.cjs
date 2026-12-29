@@ -29,7 +29,7 @@ async function advance(ms,count=1) {
 
 async function bench(config={}) {
     let emit, available, time=0, scans=0, handler=()=>{};
-    const cfg={arm:'on',driveLink:'on',demo:'off',hold:'fast'};
+    const cfg={arm:'on',driveLink:'on',demo:'off',hold:'fast',...config.saved};
     const live={ready:true,rpm:0,drive:4,park:true,freshForReturn:true};
     const actions=[];
     const signals={
@@ -44,7 +44,7 @@ async function bench(config={}) {
             };
             const echo = extra => response([q.serviceID+64].concat(d.slice(0,3),extra||[]));
             if (d.length===2) {
-                if(d[0]===241){scans++;return echo([15,26,16]);}
+                if(d[0]===241){scans++;return echo([15,26,config.changed && scans>1?32:16]);}
                 if(d[0]===99 && q.targetAddress===19 && scans<=config.busyScans) return busy;
                 return echo([3,232]);
             }
@@ -70,7 +70,137 @@ async function bench(config={}) {
 }
 const open=['adjust1','adjust2'], oem=['return1','return2'];
 const fault=(op)=>op==='adjust2'||op.startsWith('return') ? busy : null;
+async function ignition() {
+    const off={switchingOff:true,rpm:0,ready:false,park:false};
+    const on={switchingOff:false,rpm:970,ready:true,park:true};
+    const change=async(b,time,fields)=>{Object.assign(b.live,fields);await b.check(time);};
+    {
+        const b=await bench();
+        await b.check(0);
+        for(let i=1;i<=10;i++){
+            await change(b,i*12000,off);
+            assert.deepEqual(b.actions.slice(-2),oem);
+            await change(b,i*12000+1000,on);
+            assert.deepEqual(b.actions.slice(-2),open);
+            assert.equal(b.actions.length,2+i*4);
+            assert.equal(b.cfg.driveLink,'on');
+            assert(b.session.view().holding);
+        }
+        await b.session.stop();
+    }
+    for(const opt of ['transient','busy','changed','moved','eco','disarm','disconnect','stop','cancel','rpm']) {
+        const b=await bench({changed:opt==='changed'});
+        b.reply((op,n)=>op==='adjust1' && (n===1||opt==='busy') ? busy : null);
+        const start=b.check(0);
+        await settle();
+        assert.deepEqual(b.actions,['adjust1']);
+        assert(b.lines().some(s=>s.includes('첫 열림 대기')));
+        let pending;
+        if(opt==='moved'){b.live.park=false;pending=b.check(100);b.live.park=true;}
+        if(opt==='eco'){b.live.drive=7;pending=b.check(200);}
+        if(opt==='disarm')b.cfg.arm='off';
+        if(opt==='disconnect'){b.available(false);b.available(true);}
+        if(opt==='stop')pending=b.session.stop();
+        if(opt==='cancel')pending=b.session.press('OEM');
+        if(opt==='rpm'){b.live.rpm=null;pending=b.check(300);}
+        await advance(1000);
+        await Promise.all([start,pending]);
+        const expected=opt==='transient'?open:opt==='busy'?['adjust1']:opt==='cancel'?oem:[];
+        assert.deepEqual(b.actions,['adjust1'].concat(expected),opt);
+        assert(!b.session.view().releasePending && !b.cfg.g30Handback,opt);
+        if(opt==='busy'){
+            await b.check(25000);
+            assert.deepEqual(b.actions,['adjust1','adjust1']);
+            b.reply(()=>null);
+            await change(b,26000,off);
+            await change(b,27000,on);
+            assert.deepEqual(b.actions,['adjust1','adjust1'].concat(open));
+        }
+        await b.session.stop();
+    }
+    for (const event of ['midshift','restart','reconnect']) {
+        const b=await bench();
+        b.reply((op,n)=>{
+            if(n===1)return busy;
+            if(event==='midshift' && n===2){b.live.park=false; b.check(990);}
+        });
+        const first=b.check(0);
+        await settle();
+        if(event==='restart'){
+            Object.assign(b.live,off); b.check(200);
+            Object.assign(b.live,on); b.check(500);
+        }
+        if(event==='reconnect'){b.available(false);b.available(true);}
+        await advance(1000);
+        await first;
+        await settle();
+        if(event==='midshift'){
+            assert.deepEqual(b.actions,['adjust1','adjust1','return1']);
+            assert(!b.session.view().holding);
+        }else{
+            assert.deepEqual(b.actions,['adjust1']);
+            if(event==='reconnect')await change(b,2000,off);
+            await change(b,3000,on);
+            assert.deepEqual(b.actions,['adjust1'].concat(open),event);
+            assert(b.session.view().holding);
+        }
+        await b.session.stop();
+    }
+    for (const phase of ['start','hold','refusal','generic','exception']) {
+        const b=await bench();
+        if(phase==='hold')await b.check(0);
+        b.reply(op=>{
+            if(op!=='adjust2')return null;
+            if(phase==='exception')throw Error('APP_REQUEST_TEMPORARILY_NOT_ACCEPTED');
+            return phase==='refusal'?'negative':phase==='generic'?'BUSY':busy;
+        });
+        await b.check(phase==='hold'?5000:0);
+        const requests=b.actions.slice();
+        assert(!b.session.view().releasePending);
+        b.reply(()=>null);
+        await change(b,6000,{rpm:0});
+        await change(b,7000,on);
+        await b.check(14000);
+        assert.deepEqual(b.actions,requests,'no restart on RPM alone');
+        await change(b,15000,off);
+        await change(b,16000,on);
+        assert.equal(b.scans(),2);
+        if(phase==='start'||phase==='hold'){
+            assert.deepEqual(b.actions,requests.concat(open),phase);
+            assert(b.session.view().holding);
+        }else{
+            assert.deepEqual(b.actions,requests,phase);
+            await b.session.press('DRIVE'); // verified hand-back, no prior OEM tap required
+            assert.deepEqual(b.actions,requests.concat(open));
+        }
+        await b.session.stop();
+    }
+    for(const reboot of [true,false]){
+        let b=await bench();
+        await b.check(0);
+        b.reply(op=>op==='return2'?busy:null);
+        await change(b,1000,off);
+        assert.deepEqual(b.actions,open.concat(oem));
+        assert.match(b.cfg.g30Handback,/^stop:/);
+        if(reboot){
+            await b.session.stop();
+            b=await bench({saved:b.cfg});
+        }
+        b.reply(()=>null);
+        const previous=b.actions.slice();
+        await change(b,3000,{...on,park:false});
+        await change(b,3100,{park:true,drive:7});
+        assert.deepEqual(b.actions,previous);
+        await change(b,3200,{drive:4});
+        assert.deepEqual(b.actions,previous.concat(oem,open));
+        assert(b.session.view().holding);
+        assert.equal(b.cfg.g30Handback,'');
+        await b.session.stop();
+    }
+    console.log('PASS: 10 ignition cycles, no-menu startup, transient refusal, true OFF, stored recovery, guards');
+}
 async function cases() {
+    await ignition();
     {
         const b=await bench({busyScans:1});
         await b.check(999);

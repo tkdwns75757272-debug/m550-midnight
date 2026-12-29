@@ -40,6 +40,7 @@ class AutoFlap {
         this.lastAt = -Infinity;
         this.fault = false;
         this.failedStage = null;
+        this.cleanBusy = false;
         this.active = false;
         this.forceRelease = false;
         this.retry = false;
@@ -74,6 +75,7 @@ class AutoFlap {
         this.manual = action === 'DRIVE' ? 'OEM' : action;
         this.paused = false;
         this.fault = false;
+        this.cleanBusy = false;
         const program = action === 'DRIVE' ? 'on' : 'off';
         // Re-selecting a programme also retries a previously failed save.
         this.set('driveLink', program);
@@ -132,6 +134,7 @@ class AutoFlap {
         let action = release ? 'OEM' : target;
         const repeat = this.active && this.sent === action && !retry;
         this.failedStage = null;
+        this.cleanBusy = false;
         this.inflight = action;
         const t = this.now();
         let ok = false;
@@ -162,9 +165,10 @@ class AutoFlap {
             }
             if (!ok && action !== 'OEM' && s) {
                 this.failedStage = action === 'CLOSED' ? '닫기' : repeat ? '열림 유지' : '첫 열림';
+                this.cleanBusy = s.cleanBusy === true && this.linkOn && !s.releasePending;
                 // Signal changes during rollback can queue a duplicate release.
                 // Keep an explicit user OEM request, never start a second auto batch.
-                if (!this.retry && (s.releasePending || (s.banks || []).some(b => b.rollback)))
+                if (!this.retry && (this.cleanBusy || s.releasePending || (s.banks || []).some(b => b.rollback || b.neverStarted)))
                     this.forceRelease = false;
             }
         } catch (_) { ok = false; }
@@ -187,7 +191,10 @@ class AutoFlap {
         let text = '', warn = false;
         if (this.c.state.releasePending) { text = '순정 복귀 미확인 · 연결 확인 후 순정을 누르세요'; warn = true; }
         else if (this.c.state.error === 'conflict') { text = '명령값 불일치 · 반복 중지 · 순정 복귀 요청'; warn = true; }
-        else if (this.fault) { text = '요청 실패 · 반복 중지 · 순정 복귀를 확인하세요'; warn = true; }
+        else if (this.fault) {
+            text = this.cleanBusy ? '진단 통신 사용 중 · 다음 시동 대기' : '요청 실패 · 상태 확인 후 다시 선택하세요';
+            warn = true;
+        }
         else if (!this.enabled()) text = '실제 제어 꺼짐';
         else if (!p.running) text = '시동 및 회전수 신호 대기';
         else if (!p.family) text = '주행 모드 신호 대기 · 제어 중지';

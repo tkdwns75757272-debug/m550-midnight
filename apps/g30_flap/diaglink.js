@@ -21,10 +21,11 @@ function knownTwin(index) {
 // Keep the actual synchronous *transport verdict* separate from exceptions
 // containing similar words, negative ECU replies, and unanswered requests.
 const NOT_ACCEPTED = new Error('Temporary diagnostic transport refusal');
+const NOT_DISPATCHED = new Error('Transport explicitly did not take this request');
 class FlapDiag extends Diag {
     _check(verdict) {
-        if (verdict === 'APP_REQUEST_TEMPORARILY_NOT_ACCEPTED' ||
-            verdict === 'TEMPORARILY_NOT_ACCEPTED' || verdict === 'BUSY') throw NOT_ACCEPTED;
+        if (verdict === 'APP_REQUEST_TEMPORARILY_NOT_ACCEPTED') throw NOT_DISPATCHED;
+        if (verdict === 'TEMPORARILY_NOT_ACCEPTED' || verdict === 'BUSY') throw NOT_ACCEPTED;
         return super._check(verdict);
     }
 }
@@ -78,6 +79,8 @@ class DiagLink {
         } catch (err) {
             // Only expose fixed categories. Never show raw transport text or
             // turn exceptions into no-reply tickets for automatic hand-back.
+            if (!this.available || this.epoch !== epoch) return {ok:false,issue:'link'};
+            if (err === NOT_DISPATCHED) return {ok:false,issue:'busy',notAccepted:true,undispatched:true};
             if (err === NOT_ACCEPTED) return {ok:false,issue:'busy',notAccepted:true};
             const msg = err && typeof err.message === 'string' ? err.message : '';
             const issue = /^transport refused: /i.test(msg) ? 'transport' : 'call';

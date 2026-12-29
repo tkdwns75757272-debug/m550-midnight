@@ -55,6 +55,7 @@ class Pair {
                 req.data.slice(0,3).every((b,k) => r.data[k] === b);
             return {ok:ok, issue:ok ? null : r.issue || 'response', refused:!r.ok && Number.isInteger(r.nrc) && r.nrc !== 0x78,
                 notAccepted:r.ok === false && r.issue === 'busy' && r.notAccepted === true && r.nrc === undefined,
+                undispatched:r.ok === false && r.issue === 'busy' && r.undispatched === true && r.nrc === undefined,
                 unsupported:r.ok === false && r.nrc === 0x31};
         } catch (_) { return {ok:false,issue:'call'}; }
     }
@@ -69,6 +70,16 @@ class Pair {
         }
         this.held[i] = path;
         let r = await this._request(link, ident, i, path, mode);
+        if (r.undispatched) {
+            row.driveNotTaken = true;
+            // Only a clean first attempt has no possible live override.
+            // Preserve all paths during a hold, after a partial pair, or
+            // after any ambiguous reply, including a generic BUSY.
+            if (i === 0 && !held && !this.held[1] && !this.releasePending) {
+                this.held[i] = null;
+                row.neverStarted = true;
+            }
+        }
         if (!held && r.refused) {
             this.held[i] = null;
             // Alternate only after an explicit unsupported-identifier reply
@@ -89,6 +100,7 @@ class Pair {
             results[i] = r;
             const row = rows[i];
             row.released = r.ok;
+            row.returnNotTaken = r.undispatched === true;
             row.rollback = rollback;
             if (!r.ok) row.returnIssue = issue(r);
             else delete row.returnIssue;
@@ -139,7 +151,7 @@ class Pair {
             if (!rows[i].accepted) break;
         }
         if (!rows.every(b => b.accepted === true) || !allowed()) {
-            await this._release(link, ident, rows, true, canRetry);
+            if (!rows[0].neverStarted) await this._release(link, ident, rows, true, canRetry);
             return false;
         }
         // Use the same read-only field from each supported bank, never
